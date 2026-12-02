@@ -46,51 +46,56 @@ if [ -z "${prompt:-}" ] || [ ${#prompt} -lt 5 ]; then
   exit 0
 fi
 
-# --- Step 2: Extract keywords and query LTM ----------------------------------------
-# FTS joins words with AND — long queries fail. Extract meaningful terms and query each separately,
-# then rank the combined results by relevance (see Step 3).
+# --- Step 2: Build one combined query and ask LTM once ---------------------------
+# A single common word can never clear the score floor (a floor calibrated so junk maxes out
+# near 3). What separates a real match is how many of the prompt's terms one fact contains, and
+# fn_recall_by_text scores exactly that — but only if every term arrives in the SAME call.
+# One query also costs one HTTP round trip instead of one per word.
 
 # Common stop words to remove (English).
 STOP_WORDS="a an the is are was were be been being have has had do does did will would shall should may might can could i me our he him his she her they their it its that which who whom what when how"
 
-# Extract keywords: lowercase, >4 chars, remove stop words.
+# Extract keywords: lowercase, >4 chars, remove stop words. Cap the term count so a pasted
+# stack trace can't turn into a query long enough to time the hook out.
 keywords=$(echo "$prompt" | tr '[:upper:]' '[:lower:]' | grep -oE '\b[a-z]{4,}\b' | while read -r word; do
   if ! echo "$STOP_WORDS" | grep -qw "$word"; then
     echo "$word"
   fi
-done | sort -u)
+done | sort -u | head -12)
+
+if [ -z "${keywords:-}" ]; then
+  log_message "No relevant context — no usable keywords, nothing injected"
+  exit 0
+fi
 
 # Detect current project context for LTM scoring.
 # Priority: CLAUDE_PROJECT_DIR > PWD > empty (no context boost).
 CURRENT_CONTEXT="${CLAUDE_PROJECT_DIR:-$(pwd)}"
 
-# Query LTM per keyword and collect result blocks into an array.
-# Use deduplicate=true to filter out already-injected slugs (in-memory tracking in MCP server).
-# Pass current_context for context-aware scoring (+50 boost for matching projects).
-# min_score=4: empirically derived floor, not a guess. Measured across 20 unrelated queries —
-# junk scores max out at 3; genuine matches score 52+. A floor of ~4 cleanly separates them while
-# keeping every real hit (relevant multi-word queries still surface via their strongest keyword).
+# Join the terms into one OR-mode query. Newlines become spaces.
+query=$(echo "$keywords" | tr '\n' ' ')
+
+# min_score=20: a one-term match scores term_coverage (12) plus a small ts_rank tiebreak, which
+# tops out under 20. A fact has to share at least two of the prompt's terms to be injected, which
+# is the cutoff that separated genuine matches from single-word noise in the 2026-12-02 measurement.
+result=$(curl -s --max-time 10 -X POST "http://127.0.0.1:${HTTP_PORT}/api/tool" \
+  -H "Content-Type: application/json" \
+  -H "X-LTM-Token: ${LTM_AUTH_TOKEN}" \
+  -d "$(jq -n --arg query "$query" --arg ctx "$CURRENT_CONTEXT" \
+        '{tool:"ltm_recall_by_text", params:{query:$query, deduplicate:true, current_context:$ctx, min_score:20}}')" \
+  2>/dev/null) || true
+
 results=()
-
-for kw in $keywords; do
-  result=$(curl -s -X POST "http://127.0.0.1:${HTTP_PORT}/api/tool" \
-    -H "Content-Type: application/json" \
-    -H "X-LTM-Token: ${LTM_AUTH_TOKEN}" \
-    -d "{\"tool\":\"ltm_recall_by_text\",\"params\":{\"query\":\"$kw\",\"deduplicate\":true,\"current_context\":\"$CURRENT_CONTEXT\",\"min_score\":4}}" \
-    2>/dev/null) || continue
-
-  if [ -n "${result:-}" ]; then
-    formatted=$(echo "$result" | jq -r '.content[0].text // empty' 2>/dev/null) || true
-    # Skip if no results or all were filtered (empty text after deduplication).
-    if [ -n "${formatted:-}" ] && ! echo "$formatted" | grep -q "No matching memories"; then
-      # Filter out superseded memories before ranking/injection.
-      clean_formatted=$(echo "$formatted" | grep -v "\[superseded\]")
-      if [ -n "${clean_formatted:-}" ]; then
-        results+=("$clean_formatted")
-      fi
+if [ -n "${result:-}" ]; then
+  formatted=$(echo "$result" | jq -r '.content[0].text // empty' 2>/dev/null) || true
+  if [ -n "${formatted:-}" ] && ! echo "$formatted" | grep -q "No matching memories"; then
+    # Superseded memories stay out of an automatic injection — they're history, not current truth.
+    clean_formatted=$(echo "$formatted" | grep -v "\[superseded\]")
+    if [ -n "${clean_formatted:-}" ]; then
+      results+=("$clean_formatted")
     fi
   fi
-done
+fi
 
 if [ ${#results[@]} -eq 0 ]; then
   log_message "No relevant context — no memories matched, nothing injected"

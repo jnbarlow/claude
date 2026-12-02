@@ -1,4 +1,4 @@
--- LTM Schema v6.0.0 -- Applied by bootstrap.sh on SessionStart
+-- LTM Schema v8.0.0 -- Applied by bootstrap.sh on SessionStart
 -- ============================================================
 -- PostgreSQL Long-Term Memory Schema (DDL)
 -- Generated from design discussion: 2026-06-21
@@ -174,7 +174,8 @@ INSERT INTO recall_weights (signal_name, weight_value) VALUES
     ('category_coding-style',             75),  -- coding conventions & taste
     ('category_user-understanding',       90),  -- organic observations about the user — opinions formed over time
     ('category_project-insights',         60),  -- judgments about projects, architecture, patterns noticed
-    ('category_user-preferences',         70)   -- general personal preferences
+    ('category_user-preferences',         70),  -- general personal preferences
+    ('term_coverage',                     12)   -- per distinct query lexeme present in a recalled fact
 ON CONFLICT (signal_name) DO UPDATE SET weight_value = EXCLUDED.weight_value;
 
 COMMENT ON TABLE recall_weights IS 'Configurable scoring signals for associative (non-compartmentalized) recall';
@@ -536,7 +537,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE FUNCTION fn_recall_by_text(
     p_query       TEXT,
     p_current_ctx TEXT DEFAULT NULL,
-    p_mode        TEXT DEFAULT 'OR'  -- NEW: 'AND' or 'OR', defaults to 'OR' for broader recall
+    p_mode        TEXT DEFAULT 'OR'  -- 'AND' or 'OR', defaults to 'OR' for broader recall
 ) RETURNS TABLE (
     fact_id         INTEGER,
     slug            TEXT,
@@ -554,17 +555,19 @@ DECLARE
     w_ctx_match     SMALLINT := 50;
     w_recency       SMALLINT := 20;
     w_succ_penalty  SMALLINT := -10;
+    w_term_coverage SMALLINT := 12;   -- per distinct query lexeme present in the fact
     v_tsquery       tsquery;
 BEGIN
     -- Load weights from config table (defaults above used if row missing).
-    SELECT weight_value INTO w_tag_hit      FROM recall_weights WHERE signal_name = 'tag_hit';
-    SELECT weight_value INTO w_ctx_match    FROM recall_weights WHERE signal_name = 'context_match';
-    SELECT weight_value INTO w_recency      FROM recall_weights WHERE signal_name = 'recency_bonus';
-    SELECT weight_value INTO w_succ_penalty FROM recall_weights WHERE signal_name = 'succession_penalty';
+    SELECT weight_value INTO w_tag_hit       FROM recall_weights WHERE signal_name = 'tag_hit';
+    SELECT weight_value INTO w_ctx_match     FROM recall_weights WHERE signal_name = 'context_match';
+    SELECT weight_value INTO w_recency       FROM recall_weights WHERE signal_name = 'recency_bonus';
+    SELECT weight_value INTO w_succ_penalty  FROM recall_weights WHERE signal_name = 'succession_penalty';
+    SELECT weight_value INTO w_term_coverage FROM recall_weights WHERE signal_name = 'term_coverage';
 
     -- Resolve current context if provided.
     IF p_current_ctx IS NOT NULL THEN
-        SELECT context_key INTO v_ctx_key FROM dim_context WHERE context_name = p_current_ctx;
+        SELECT context_key INTO v_ctx_key FROM dim_context WHERE context_name = p_current_ctx AND is_active = true;
     END IF;
 
     -- Build tsquery based on mode: OR (default, broader) or AND (strict).
@@ -601,8 +604,17 @@ BEGIN
                dc.category_name::VARCHAR(50)    AS category,
                dctx.context_name::TEXT          AS primary_context,
 
-               -- Base score: FTS rank (normalized 0-1 scaled to ~40 points max), plus configurable signals.
-               (ts_rank(to_tsvector('english', fm.title || ' ' || fm.body), v_tsquery) * 40)::INTEGER
+               -- Term coverage: how many of the query's distinct lexemes actually occur in this
+               -- fact. This is the signal ts_rank throws away — a fact sharing four terms with the
+               -- prompt beats one sharing a single term, regardless of how long either fact is.
+               (SELECT count(DISTINCT q)::INTEGER
+                  FROM regexp_split_to_table(v_tsquery::text, ' & | \| ') AS raw
+                       , LATERAL (SELECT btrim(raw, '''') AS q) s
+                 WHERE q <> '' AND to_tsvector('english', fm.title || ' ' || fm.body) @@ quote_literal(q)::tsquery)
+                 * w_term_coverage
+
+                 -- ts_rank kept as a small tiebreak only (capped), so density never overrides coverage.
+             + LEAST((ts_rank(to_tsvector('english', fm.title || ' ' || fm.body), v_tsquery) * 40)::INTEGER, 6)
              + CASE WHEN NOT fm.is_current THEN w_succ_penalty ELSE 0 END
              + CASE WHEN v_ctx_key IS NOT NULL
                         AND (fm.context_key = v_ctx_key OR EXISTS (
@@ -813,4 +825,4 @@ $$ LANGUAGE plpgsql;
 COMMIT;
 
 -- Record this version as applied (outside transaction for safety)
-INSERT INTO ltm_initialized (schema_version) VALUES (7) ON CONFLICT DO NOTHING;
+INSERT INTO ltm_initialized (schema_version) VALUES (8) ON CONFLICT DO NOTHING;
