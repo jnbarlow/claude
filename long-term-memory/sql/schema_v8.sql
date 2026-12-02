@@ -257,10 +257,16 @@ BEGIN
       FROM _synonym_pairs pairs
      WHERE child.tag_key = pairs.child_key
        AND child.parent_key IS DISTINCT FROM pairs.parent_key;
-    -- Drop parent links the groups no longer produce, so a corrected rule can't leave a cycle behind.
-    UPDATE dim_tag SET parent_key = NULL
-     WHERE parent_key IS NOT NULL
-       AND tag_key NOT IN (SELECT child_key FROM _synonym_pairs);
+    -- Only clear parent links this function previously created. Wiping every parent_key that isn't in
+    -- the current pair set would erase a group the moment a second synonym group existed, and it would
+    -- erase a parent someone set by hand. A link counts as owned when both tags are members of one group.
+    UPDATE dim_tag child
+       SET parent_key = NULL
+      FROM dim_tag parent, tag_synonyms s
+     WHERE child.parent_key = parent.tag_key
+       AND child.tag_key NOT IN (SELECT child_key FROM _synonym_pairs)
+       AND fn_tag_matches_word(child.tag_name, s.term)
+       AND fn_tag_matches_word(parent.tag_name, s.synonym);
     GET DIAGNOSTICS v_linked = ROW_COUNT;
     RETURN v_linked;
 END;

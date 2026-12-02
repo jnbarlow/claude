@@ -11,7 +11,7 @@ tags: [memory, postgresql, storage]
 
 ## ⚠️ DELETE is cleanup only — NEVER routine
 
-`ltm_delete_fact` **physically and irreversibly removes a memory** (and its tags, contexts, succession chain, and verification events). This is the data-layer equivalent of deleting a thought from your brain — there is no undo. Do NOT call it during normal conversation flow, never as part of supersession, and never to "clean up" memories that are merely outdated or incomplete (use `ltm_supersede_fact` for that instead — it's reversible).
+`ltm_delete_fact` **soft-deletes a memory** (`is_deleted` set, `deleted_at` stamped) so it drops out of recall, listing, and preload while the row stays recoverable until a future purge. Do NOT call it during normal conversation flow, never as part of supersession, and never to "clean up" memories that are merely outdated or incomplete (use `ltm_supersede_fact` for that instead — it keeps the history).
 
 Use delete ONLY when the user explicitly asks to remove/purge a memory, or when consolidating duplicates: after merging two duplicate memories into one current fact via supersession, you may delete the now-redundant old version(s) if the user confirms. See **Self-Heal** below for the full workflow.
 
@@ -29,7 +29,7 @@ When either trigger fires, run this pass:
 3. **Merge (reversible):** for duplicates, use `ltm_supersede_fact` to fold one into a `_v1` copy of the other — leaving exactly one current memory. This is safe and reversible.
 4. **Propose delete:** present the resulting list of superseded/redundant slugs as a *proposed* deletion for the user to approve in one tap. **Do not auto-delete.** Only call `ltm_delete_fact` after the user confirms.
 
-This keeps memory tidy without ever deleting silently — consistent with issue-7's "never automatically delete" rule.
+This keeps memory tidy without ever deleting silently — consistent with the "never automatically delete" rule.
 
 ## When to Store Information
 
@@ -187,7 +187,7 @@ Example call:
 
 ### Delete a Memory (Cleanup Only — See Warning Above)
 
-**Physically and irreversibly removes a memory.** Use only for manual cleanup requests or after consolidating duplicates via supersession. Never call during normal flow; never auto-delete. Returns `-1` gracefully if slug not found — does not crash mid-conversation.
+**Marks a memory deleted** (`is_deleted`, with `deleted_at` stamped) so it drops out of recall, listing, and preload. The row stays in the table. Use only for manual cleanup requests or after consolidating duplicates via supersession. Never call during normal flow; never auto-delete. Returns `-1` gracefully if slug not found — does not crash mid-conversation.
 
 **Tool:** `ltm_delete_fact(slug: string)`
 

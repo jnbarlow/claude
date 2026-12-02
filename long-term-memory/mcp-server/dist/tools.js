@@ -27,8 +27,8 @@ function filterInjectedResults(rows, slugField = "slug") {
     return { filteredRows: filtered, allFiltered };
 }
 const notConfigured = () => ({ content: [{ type: "text", text: "🧠 LTM not configured." }] });
-function fmt(text) {
-    return { content: [{ type: "text", text }] };
+function fmt(text, structuredContent) {
+    return structuredContent ? { content: [{ type: "text", text }], structuredContent } : { content: [{ type: "text", text }] };
 }
 // Build the tool-definition list. Each entry carries its Zod schema so both
 // transports expose identical input contracts.
@@ -91,7 +91,9 @@ export function buildToolDefinitions() {
                     output += `\n    Body: ${r.body || ""}`;
                 }
             }
-            return fmt(output);
+            return fmt(output, {
+                results: rows.map(r => ({ slug: r.slug, score: r.relevance_score, title: r.title, is_current: r.is_current })),
+            });
         },
     });
     // ─── ltm_recall_by_text ────────────────────────────────────────────
@@ -134,7 +136,9 @@ export function buildToolDefinitions() {
                     output += `\n    Body: ${r.body || ""}`;
                 }
             }
-            return fmt(output);
+            return fmt(output, {
+                results: rows.map(r => ({ slug: r.slug, score: r.relevance_score, title: r.title, is_current: r.is_current })),
+            });
         },
     });
     // ─── ltm_supersede_fact ────────────────────────────────────────────

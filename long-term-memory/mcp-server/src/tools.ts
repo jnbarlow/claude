@@ -16,7 +16,10 @@ interface McpContent {
   text: string;
 }
 
-type McpResult = { content: McpContent[] };
+// structuredContent is optional and ignored by the MCP client, which only reads content[].
+// The hook scripts read it instead of parsing the prose, so a memory whose body happens to
+// contain a "Slug: ... | Score: ..." line can't forge an injected result.
+type McpResult = { content: McpContent[]; structuredContent?: Record<string, unknown> };
 export type { McpResult };
 
 // Per-process dedup of slugs injected this session. Lives in whichever process
@@ -41,8 +44,8 @@ function filterInjectedResults(rows: any[], slugField: string = "slug"): { filte
 
 const notConfigured = (): McpResult => ({ content: [{ type: "text", text: "🧠 LTM not configured." }] });
 
-function fmt(text: string): McpResult {
-  return { content: [{ type: "text", text }] };
+function fmt(text: string, structuredContent?: Record<string, unknown>): McpResult {
+  return structuredContent ? { content: [{ type: "text", text }], structuredContent } : { content: [{ type: "text", text }] };
 }
 
 // Build the tool-definition list. Each entry carries its Zod schema so both
@@ -107,7 +110,9 @@ export function buildToolDefinitions() {
           output += `\n    Body: ${r.body || ""}`;
         }
       }
-      return fmt(output);
+      return fmt(output, {
+        results: rows.map(r => ({ slug: r.slug, score: r.relevance_score, title: r.title, is_current: r.is_current })),
+      });
     },
   });
 
@@ -149,7 +154,9 @@ export function buildToolDefinitions() {
           output += `\n    Body: ${r.body || ""}`;
         }
       }
-      return fmt(output);
+      return fmt(output, {
+        results: rows.map(r => ({ slug: r.slug, score: r.relevance_score, title: r.title, is_current: r.is_current })),
+      });
     },
   });
 

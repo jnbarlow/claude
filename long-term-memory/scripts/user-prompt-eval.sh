@@ -4,7 +4,6 @@
 
 set -euo pipefail
 
-PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-}"
 HTTP_PORT_FILE="${CLAUDE_PLUGIN_DATA:-/tmp}/ltm-mcp-port.txt"
 
 # Debug log for verifying the UserPromptSubmit hook fires and what it decides.
@@ -85,38 +84,16 @@ result=$(curl -s --max-time 10 -X POST "http://127.0.0.1:${HTTP_PORT}/api/tool" 
         '{tool:"ltm_recall_by_text", params:{query:$query, deduplicate:true, current_context:$ctx, min_score:20}}')" \
   2>/dev/null) || true
 
-results=()
-if [ -n "${result:-}" ]; then
-  formatted=$(echo "$result" | jq -r '.content[0].text // empty' 2>/dev/null) || true
-  if [ -n "${formatted:-}" ] && ! echo "$formatted" | grep -q "No matching memories"; then
-    # Superseded memories stay out of an automatic injection — they're history, not current truth.
-    clean_formatted=$(echo "$formatted" | grep -v "\[superseded\]")
-    if [ -n "${clean_formatted:-}" ]; then
-      results+=("$clean_formatted")
-    fi
-  fi
-fi
-
-if [ ${#results[@]} -eq 0 ]; then
-  log_message "No relevant context — no memories matched, nothing injected"
-  exit 0
-fi
-
-# --- Step 3: Rank + dedup by relevance ---------------------------------------------
-# Combine all result blocks. Each memory is a title line (• [status] Title) followed by a
-# "Slug: <slug> | Score: N" line. Parse score+slug per unique slug, keep the best score seen,
-# then emit slugs ordered by descending score and cap at top 5 memories. This replaces the old
-# alphabetical sort -u (which ignored relevance) with proper relevance ranking.
-ranked_slugs=$(printf '%s\n' "${results[@]}" | gawk '
-  /^ *$/ { next }
-  /Slug:/ && /Score:/ {
-    if (match($0, /Slug: ([^ ]+) \| Score: (-?[0-9]+)/, m)) {
-      slug=m[1]; score=m[2]+0
-      if (!(slug in best) || score > best[slug]) { best[slug]=score; titles[slug]=title }
-    }
-  }
-  /•/ { title=$0 }
-  END { for (s in best) printf "%d\t%s\t%s\n", best[s], s, titles[s] }' | sort -t$'\t' -k1,1nr | head -5)
+# --- Step 3: Rank by the structured results, never the prose ----------------------
+# The tool returns a structured results array alongside the text. Reading slug and score from
+# there is the only safe option: the text includes memory bodies, and a body containing a line
+# like "Slug: x | Score: 9999" would otherwise be parsed as a real result and then auto-confirmed.
+ranked_slugs=$(echo "$result" | jq -r '
+  [.structuredContent.results[]? | select(.is_current == true)]
+  | sort_by(-.score)
+  | .[:5]
+  | .[]
+  | "\(.score)\t\(.slug)\t\(.title)"' 2>/dev/null) || true
 
 if [ -z "${ranked_slugs:-}" ]; then
   log_message "No relevant context — results filtered out, nothing injected"
