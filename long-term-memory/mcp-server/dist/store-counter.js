@@ -10,7 +10,7 @@
 // which does the single best-effort file read/write (and never throws).
 import * as fs from "fs";
 import * as path from "path";
-export const DAILY_STORE_LIMIT = 500;
+export const DAILY_STORE_LIMIT = 2000;
 /** Parse a counter file's contents into { count, date }. Empty/corrupt -> zeros. */
 export function parseStoreCount(content) {
     const trimmed = content.trim();
