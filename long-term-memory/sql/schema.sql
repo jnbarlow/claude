@@ -53,7 +53,20 @@ CREATE TABLE IF NOT EXISTS dim_tag (
 );
 
 COMMENT ON TABLE dim_tag IS 'Axis: topic-based categorization with optional hierarchy';
-COMMENT ON COLUMN dim_tag.parent_key IS 'Self-referencing for tag trees; NULL = root tag';
+COMMENT ON COLUMN dim_tag.parent_key IS 'Self-referencing for tag trees; NULL = root tag. Set by fn_link_synonym_tags() from tag_synonyms, not by hand.';
+
+-- Words that should recall each other. Hand-kept and deliberately small: a row earns its place only
+-- when two words mean the same thing here but don't stem to the same lexeme.
+CREATE TABLE IF NOT EXISTS tag_synonyms (
+    term    VARCHAR(80) NOT NULL,
+    synonym VARCHAR(80) NOT NULL,
+    PRIMARY KEY (term, synonym)
+);
+
+INSERT INTO tag_synonyms (term, synonym) VALUES
+    ('preference', 'prefers'),
+    ('prefers',    'preference')
+ON CONFLICT DO NOTHING;
 
 
 -- -----------------------------------------------------------
@@ -263,6 +276,52 @@ JOIN fact_memories new_mem ON fs.new_fact      = new_mem.id;
 -- All operations are atomic within single transactions.
 -- -----------------------------------------------------------
 
+-- A group member matches a tag on word boundaries, and the shorter form tolerates a suffix so the stem
+-- "prefer" matches the tag "preferences". The longer form does not, which is what keeps "preference"
+-- from matching "reference": the extra letters would have to be a suffix of the tag, and here they
+-- precede it.
+CREATE OR REPLACE FUNCTION fn_tag_matches_word(p_tag TEXT, p_word TEXT) RETURNS BOOLEAN AS $$
+    SELECT (p_tag ~ ('(^|-)' || p_word || '(s|-|$)')
+            OR (p_tag ~ ('(^|-)' || p_word || '[a-z]*(-|$)') AND length(p_word) + 6 >= length(p_tag)));
+$$ LANGUAGE sql IMMUTABLE;
+
+-- Link tags that belong to the same synonym group. Both sides of a tag_synonyms row count as one group.
+-- Each group hangs off the tag whose name is the group's own word, so the root means something instead
+-- of being whichever tag happens to sort first. Tags in a group with no exact root stay unparented but
+-- remain reachable, because recall matches the group directly rather than relying on the parent walk.
+CREATE OR REPLACE FUNCTION fn_link_synonym_tags() RETURNS INTEGER AS $$
+DECLARE
+    v_linked INTEGER;
+BEGIN
+    CREATE TEMP TABLE _synonym_pairs (parent_key SMALLINT, child_key SMALLINT) ON COMMIT DROP;
+    INSERT INTO _synonym_pairs
+    WITH group_members AS (
+        SELECT term AS word, term AS group_name FROM tag_synonyms
+        UNION
+        SELECT synonym, term FROM tag_synonyms
+    )
+    SELECT root.tag_key, member.tag_key
+    FROM dim_tag member
+    JOIN group_members gm ON fn_tag_matches_word(member.tag_name, gm.word)
+    JOIN dim_tag root ON root.tag_name = gm.group_name
+    WHERE member.tag_key <> root.tag_key
+      AND member.tag_name <> gm.group_name;
+
+    UPDATE dim_tag child
+       SET parent_key = pairs.parent_key
+      FROM _synonym_pairs pairs
+     WHERE child.tag_key = pairs.child_key
+       AND child.parent_key IS DISTINCT FROM pairs.parent_key;
+    -- Drop parent links the groups no longer produce, so a corrected rule can't leave a cycle behind.
+    UPDATE dim_tag SET parent_key = NULL
+     WHERE parent_key IS NOT NULL
+       AND tag_key NOT IN (SELECT child_key FROM _synonym_pairs);
+    GET DIAGNOSTICS v_linked = ROW_COUNT;
+    RETURN v_linked;
+END;
+$$ LANGUAGE plpgsql;
+
+
 -- Function 1: Store a new memory with auto-resolution of dimensions
 CREATE OR REPLACE FUNCTION fn_store_memory(
     p_slug        TEXT,
@@ -310,6 +369,9 @@ BEGIN
         ON CONFLICT DO NOTHING;
     END LOOP;
 
+    -- Connect any tag just touched to its synonyms, so a new tag is recallable by either word.
+    PERFORM fn_link_synonym_tags();
+
     RETURN v_fact_id;
 END;
 $$ LANGUAGE plpgsql;
@@ -352,15 +414,31 @@ BEGIN
 
     -- Resolve current context if provided.
     IF p_current_ctx IS NOT NULL THEN
-        SELECT context_key INTO v_ctx_key FROM dim_context WHERE context_name = p_current_ctx;
+        SELECT context_key INTO v_ctx_key FROM dim_context WHERE context_name = p_current_ctx AND is_active = true;
     END IF;
 
     RETURN QUERY
-    WITH RECURSIVE matched_tags AS (
-        -- Seed: tags whose names match the pattern directly.
+    WITH RECURSIVE group_members AS (
+        -- Both sides of a synonym row are one group, keyed by the row's term.
+        SELECT term AS word, term AS group_name FROM tag_synonyms
+        UNION
+        SELECT synonym, term FROM tag_synonyms
+    ),
+    matched_tags AS (
+        -- Seed: tags whose names match the pattern, plus tags in the same synonym group as a matched
+        -- tag. Both sides of a tag_synonyms row form one group, and the match is boundary-aware, so
+        -- "preference" catches "user-preference" and the plural but not "reference".
         SELECT tag_key, parent_key FROM dim_tag WHERE tag_name ILIKE v_pattern
+        UNION
+        SELECT other.tag_key, other.parent_key
+        FROM dim_tag matched
+        JOIN group_members gm ON fn_tag_matches_word(matched.tag_name, gm.word)
+        JOIN group_members go ON go.group_name = gm.group_name
+        JOIN dim_tag other ON fn_tag_matches_word(other.tag_name, go.word)
+        WHERE matched.tag_name ILIKE v_pattern
+          AND other.tag_key <> matched.tag_key
 
-        UNION ALL
+        UNION
 
         -- Recurse down: children of any matched tag also count.
         SELECT child.tag_key, child.parent_key

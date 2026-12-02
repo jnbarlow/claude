@@ -199,6 +199,256 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- 3. A tag hierarchy Postgres maintains, so topic recall generalizes past the literal tag.
+--
+--    fn_recall_by_topic walks from a matched tag to its children, but nothing ever set parent_key, so
+--    the walk matched exactly what the literal pattern already matched. pg_trgm can't fill this in:
+--    similarity scoring ranks a fact that merely contains the word above the fact about it. What does
+--    generalize is a small, hand-kept synonym list — preference finds prefers — applied both when a tag
+--    is stored and to the tags already there.
+
+-- Words that should recall each other. Deliberately small and hand-kept: a row earns its place when
+-- two words mean the same thing here. Matching is on word boundaries within the tag, so "preference"
+-- links "user-preference" and "preferences" but not "reference", which merely contains the letters.
+CREATE TABLE IF NOT EXISTS tag_synonyms (
+    term    VARCHAR(80) NOT NULL,
+    synonym VARCHAR(80) NOT NULL,
+    PRIMARY KEY (term, synonym)
+);
+
+INSERT INTO tag_synonyms (term, synonym) VALUES
+    ('preference', 'prefers'),
+    ('prefers',    'preference')
+ON CONFLICT DO NOTHING;
+
+-- A group member matches a tag on word boundaries, and the shorter form tolerates a suffix so the stem
+-- "prefer" matches the tag "preferences". The longer form does not, which is what keeps "preference"
+-- from matching "reference": the extra letters would have to be a suffix of the tag, and here they
+-- precede it.
+CREATE OR REPLACE FUNCTION fn_tag_matches_word(p_tag TEXT, p_word TEXT) RETURNS BOOLEAN AS $$
+    SELECT (p_tag ~ ('(^|-)' || p_word || '(s|-|$)')
+            OR (p_tag ~ ('(^|-)' || p_word || '[a-z]*(-|$)') AND length(p_word) + 6 >= length(p_tag)));
+$$ LANGUAGE sql IMMUTABLE;
+
+-- Link tags that belong to the same synonym group. Both sides of a tag_synonyms row count as one group.
+-- Each group hangs off the tag whose name is the group's own word, so the root means something instead
+-- of being whichever tag happens to sort first. Tags in a group with no exact root stay unparented but
+-- remain reachable, because recall matches the group directly rather than relying on the parent walk.
+CREATE OR REPLACE FUNCTION fn_link_synonym_tags() RETURNS INTEGER AS $$
+DECLARE
+    v_linked INTEGER;
+BEGIN
+    CREATE TEMP TABLE _synonym_pairs (parent_key SMALLINT, child_key SMALLINT) ON COMMIT DROP;
+    INSERT INTO _synonym_pairs
+    WITH group_members AS (
+        SELECT term AS word, term AS group_name FROM tag_synonyms
+        UNION
+        SELECT synonym, term FROM tag_synonyms
+    )
+    SELECT root.tag_key, member.tag_key
+    FROM dim_tag member
+    JOIN group_members gm ON fn_tag_matches_word(member.tag_name, gm.word)
+    JOIN dim_tag root ON root.tag_name = gm.group_name
+    WHERE member.tag_key <> root.tag_key
+      AND member.tag_name <> gm.group_name;
+
+    UPDATE dim_tag child
+       SET parent_key = pairs.parent_key
+      FROM _synonym_pairs pairs
+     WHERE child.tag_key = pairs.child_key
+       AND child.parent_key IS DISTINCT FROM pairs.parent_key;
+    -- Drop parent links the groups no longer produce, so a corrected rule can't leave a cycle behind.
+    UPDATE dim_tag SET parent_key = NULL
+     WHERE parent_key IS NOT NULL
+       AND tag_key NOT IN (SELECT child_key FROM _synonym_pairs);
+    GET DIAGNOSTICS v_linked = ROW_COUNT;
+    RETURN v_linked;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Attach synonym links at the moment a tag is created, so a new tag comes back already connected
+-- instead of waiting for someone to rebuild the tree.
+CREATE OR REPLACE FUNCTION fn_store_memory(
+    p_slug        TEXT,
+    p_category    TEXT,
+    p_context     TEXT,
+    p_title       TEXT,
+    p_body        TEXT,
+    p_tag_names   TEXT[] DEFAULT '{}'
+) RETURNS INTEGER AS $$
+DECLARE
+    v_cat_key     SMALLINT;
+    v_ctx_key     SMALLINT;
+    v_fact_id     INTEGER;
+    v_tag_name    TEXT;       -- iterator for the text array
+    v_tk          SMALLINT;  -- resolved tag key after lookup/insert
+BEGIN
+    -- Resolve category (create if missing) — always SELECT afterward in case row already existed.
+    INSERT INTO dim_category (category_name) VALUES (p_category)
+    ON CONFLICT (category_name) DO NOTHING;
+    SELECT category_key INTO v_cat_key FROM dim_category WHERE category_name = p_category;
+
+    -- Resolve context (create if missing). Upsert pattern matches category table to prevent dimension bloat.
+    INSERT INTO dim_context (context_name) VALUES (p_context)
+    ON CONFLICT DO NOTHING;
+    SELECT context_key INTO v_ctx_key FROM dim_context WHERE context_name = p_context AND is_active = true LIMIT 1;
+
+    -- Guard: refuse duplicate slugs that are still current.
+    IF EXISTS (SELECT 1 FROM fact_memories WHERE slug = p_slug AND is_current = true) THEN
+        RAISE EXCEPTION 'A current memory with slug "%" already exists. Use fn_supersede_fact() instead.', p_slug;
+    END IF;
+
+    -- Insert the fact.
+    INSERT INTO fact_memories (category_key, context_key, slug, title, body, is_current)
+    VALUES (v_cat_key, v_ctx_key, p_slug, p_title, p_body, true)
+    RETURNING id INTO v_fact_id;
+
+    -- Tag bridge: resolve each tag name and insert.
+    FOREACH v_tag_name IN ARRAY p_tag_names LOOP
+        INSERT INTO dim_tag (tag_name) VALUES (v_tag_name)
+        ON CONFLICT (tag_name) DO NOTHING;
+        SELECT tag_key INTO v_tk FROM dim_tag WHERE tag_name = v_tag_name;
+
+        INSERT INTO fact_memory_tags (memory_id, tag_key)
+        VALUES (v_fact_id, v_tk)
+        ON CONFLICT DO NOTHING;
+    END LOOP;
+
+    -- Connect any tag just touched to its synonyms, so a new tag is recallable by either word.
+    PERFORM fn_link_synonym_tags();
+
+    RETURN v_fact_id;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Recall a tag's synonyms too, not just its children. The parent walk only travels downward, so a
+-- search for the child tag would miss facts tagged with the parent. Matching synonyms in the seed
+-- makes the relationship symmetric without depending on which side the link points.
+CREATE OR REPLACE FUNCTION fn_recall_by_topic(
+    p_tag_pattern   TEXT DEFAULT '%',
+    p_current_ctx   TEXT DEFAULT NULL
+) RETURNS TABLE (
+    fact_id         INTEGER,
+    slug            TEXT,
+    title           TEXT,
+    body            TEXT,
+    is_current      BOOLEAN,
+    category        VARCHAR(50),
+    relevance_score  INTEGER,
+    primary_context TEXT,
+    tags            TEXT[]
+) AS $$
+DECLARE
+    v_ctx_key       SMALLINT;
+    w_tag_hit       SMALLINT := 30;
+    w_ctx_match     SMALLINT := 50;
+    w_recency       SMALLINT := 20;
+    w_succ_penalty  SMALLINT := -10;
+    v_pattern       TEXT;
+BEGIN
+    -- Load weights from config table (defaults above used if row missing).
+    SELECT weight_value INTO w_tag_hit      FROM recall_weights WHERE signal_name = 'tag_hit';
+    SELECT weight_value INTO w_ctx_match    FROM recall_weights WHERE signal_name = 'context_match';
+    SELECT weight_value INTO w_recency      FROM recall_weights WHERE signal_name = 'recency_bonus';
+    SELECT weight_value INTO w_succ_penalty FROM recall_weights WHERE signal_name = 'succession_penalty';
+
+    -- Auto-wrap with wildcards if pattern contains no % or _ (substring match is almost always what's wanted).
+    v_pattern := p_tag_pattern;
+    IF POSITION('%' IN v_pattern) = 0 AND POSITION('_' IN v_pattern) = 0 THEN
+        v_pattern := '%' || v_pattern || '%';
+    END IF;
+
+    -- Resolve current context if provided.
+    IF p_current_ctx IS NOT NULL THEN
+        SELECT context_key INTO v_ctx_key FROM dim_context WHERE context_name = p_current_ctx AND is_active = true;
+    END IF;
+
+    RETURN QUERY
+    WITH RECURSIVE group_members AS (
+        -- Both sides of a synonym row are one group, keyed by the row's term.
+        SELECT term AS word, term AS group_name FROM tag_synonyms
+        UNION
+        SELECT synonym, term FROM tag_synonyms
+    ),
+    matched_tags AS (
+        -- Seed: tags whose names match the pattern, plus tags in the same synonym group as a matched
+        -- tag. Both sides of a tag_synonyms row form one group, and the match is boundary-aware, so
+        -- "preference" catches "user-preference" and the plural but not "reference".
+        SELECT tag_key, parent_key FROM dim_tag WHERE tag_name ILIKE v_pattern
+        UNION
+        SELECT other.tag_key, other.parent_key
+        FROM dim_tag matched
+        JOIN group_members gm ON fn_tag_matches_word(matched.tag_name, gm.word)
+        JOIN group_members go ON go.group_name = gm.group_name
+        JOIN dim_tag other ON fn_tag_matches_word(other.tag_name, go.word)
+        WHERE matched.tag_name ILIKE v_pattern
+          AND other.tag_key <> matched.tag_key
+
+        UNION
+
+        -- Recurse down: children of any matched tag also count.
+        SELECT child.tag_key, child.parent_key
+        FROM dim_tag child
+        JOIN matched_tags mt ON child.parent_key = mt.tag_key
+    ),
+    hit AS (
+        -- Every fact that carries at least one matching tag — joined directly through the bridge.
+        SELECT DISTINCT fm.id  AS fact_id,
+               fm.slug::TEXT         AS slug,
+               fm.title::TEXT       AS title,
+               fm.body             AS body,
+               fm.is_current   AS is_current,
+               dc.category_name::VARCHAR(50)    AS category,
+               dctx.context_name::TEXT          AS primary_context,
+
+               -- Relevance score: sum of configurable signals.
+               CASE WHEN NOT fm.is_current THEN w_succ_penalty ELSE 0 END
+             + CASE WHEN v_ctx_key IS NOT NULL
+                        AND (fm.context_key = v_ctx_key OR EXISTS (
+                            SELECT 1 FROM fact_memory_contexts_bridge fcbr
+                            WHERE fcbr.memory_id = fm.id AND fcbr.context_key = v_ctx_key
+                         )) THEN w_ctx_match ELSE 0 END
+             + CASE WHEN EXISTS (
+                    SELECT 1 FROM verification_events ve
+                    WHERE ve.memory_id = fm.id
+                      AND ve.recorded_at > NOW() - INTERVAL '90 days'
+                      AND ve.result = 'confirmed'
+                 ) THEN w_recency ELSE 0 END
+             AS base_score
+
+        FROM fact_memories fm
+        JOIN dim_category dc   ON fm.category_key = dc.category_key
+        JOIN dim_context dctx  ON fm.context_key   = dctx.context_key
+        JOIN fact_memory_tags ftag ON fm.id = ftag.memory_id
+        JOIN matched_tags mt    ON ftag.tag_key = mt.tag_key
+        WHERE fm.is_deleted = false
+    ),
+    ranked AS (
+        SELECT h.*,
+               -- Per-tag-hit bonus: how many matching tags does this fact carry?
+               (w_tag_hit * (SELECT COUNT(*)::INTEGER FROM fact_memory_tags ft2
+                            WHERE ft2.memory_id = h.fact_id
+                              AND ft2.tag_key IN (SELECT tag_key FROM matched_tags))
+             + h.base_score)::INTEGER AS relevance_score_final
+
+        FROM hit h
+    )
+    SELECT r.fact_id, r.slug, r.title, r.body, r.is_current, r.category,
+           r.relevance_score_final,
+           r.primary_context,
+           (SELECT ARRAY_AGG(dt.tag_name::TEXT ORDER BY dt.tag_name)
+            FROM fact_memory_tags ft3 JOIN dim_tag dt ON ft3.tag_key = dt.tag_key
+            WHERE ft3.memory_id = r.fact_id)
+
+    FROM ranked r
+    ORDER BY relevance_score_final DESC;
+
+END;
+$$ LANGUAGE plpgsql;
+
+-- Backfill: connect the tags that already exist.
+SELECT fn_link_synonym_tags();
+
 COMMIT;
 
 INSERT INTO ltm_initialized (schema_version) VALUES (8) ON CONFLICT DO NOTHING;
