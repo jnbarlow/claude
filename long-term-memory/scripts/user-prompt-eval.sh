@@ -136,6 +136,18 @@ done <<< "$ranked_slugs"
 inject_count=$(printf '%s\n' "$ranked_slugs" | grep -c . || true)
 log_message "Relevant memories found (${inject_count}) — injecting into context (top ${inject_count}/5 by relevance)"
 
+# Record that each injected fact was genuinely relevant. This is what the recency bonus reads —
+# verification_events was empty, so the bonus could never fire. Best-effort: a failure here must
+# not cost the injection, which is the whole point of the hook.
+while IFS=$'\t' read -r score slug title; do
+  [ -z "${slug:-}" ] && continue
+  curl -s --max-time 10 -X POST "http://127.0.0.1:${HTTP_PORT}/api/tool" \
+    -H "Content-Type: application/json" \
+    -H "X-LTM-Token: ${LTM_AUTH_TOKEN}" \
+    -d "$(jq -n --arg slug "$slug" '{tool:"ltm_verify_fact", params:{slug:$slug, result_val:"confirmed"}}')" \
+    >/dev/null 2>&1 || true
+done <<< "$ranked_slugs"
+
 # --- Step 4: Output JSON with additionalContext -----------------------------------
 # Use jq to safely escape the text content (handles quotes, newlines, special chars).
 

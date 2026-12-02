@@ -62,6 +62,13 @@ export function buildToolDefinitions() {
       );
       if (!result.ok) return fmt("❌ Failed to store memory.");
       const fact_id = result.data?.rows[0]?.fn_store_memory;
+      // The context bonus matches the project path the recall hook sends. The model's own context
+      // string is a label ("hots", "the storefront project") and almost never equals that path, so
+      // attach the path as a second context when we know it. Failure here doesn't fail the store.
+      const projectDir = process.env.CLAUDE_PROJECT_DIR;
+      if (projectDir && projectDir !== context) {
+        await withClient(async (client) => client.query(`SELECT fn_add_context($1, $2)`, [slug, projectDir]));
+      }
       incrementDailyStoreCount();
       return fmt(`🧠 Stored (fact_id=${fact_id}) ✓`);
     },

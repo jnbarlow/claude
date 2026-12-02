@@ -57,7 +57,7 @@ store_count() {
   if [[ "$raw" =~ ^[0-9]+$ ]]; then echo "$raw"; else echo "0"; fi
 }
 
-log_message "Daily store count: $(store_count)/500"
+log_message "Daily store count: $(store_count)/2000"
 
 # --- Step 3: Emit a prompt for Claude to decide storage --------------------------
 # Option A: judgment lives in the model, not bash regex. We inject an additionalContext
@@ -69,10 +69,10 @@ log_message "Daily store count: $(store_count)/500"
 
 # At the daily cap: only surface a notice for genuinely new items (nothing lost for
 # duplicates), so Claude can offer to reset/raise it.
-if [ "$(store_count)" -ge 500 ]; then
+if [ "$(store_count)" -ge 2000 ]; then
   log_message "Daily limit reached — surfacing cap notice"
   echo ""
-  echo "⚠️ LTM daily store cap reached (500/day). If you want more auto-stores today, say so and I'll raise the cap in scripts/stop-eval.sh."
+  echo "⚠️ LTM daily store cap reached (2000/day). If you want more auto-stores today, say so and I'll raise the cap in scripts/stop-eval.sh."
 fi
 
 # Two asks, kept separate so neither crowds the other out. A smaller model follows one narrow
