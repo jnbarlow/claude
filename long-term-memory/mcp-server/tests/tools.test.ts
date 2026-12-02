@@ -59,6 +59,13 @@ describe("buildToolDefinitions", () => {
     expect(tags.safeParse(undefined).success).toBe(true);
   });
 
+  it("makes ltm_recall_by_text.deduplicate optional", () => {
+    const deduplicate = byName.get("ltm_recall_by_text")!.schema.deduplicate as any;
+    expect(deduplicate.safeParse(undefined).success).toBe(true);
+    expect(deduplicate.safeParse(true).success).toBe(true);
+    expect(deduplicate.safeParse("yes").success).toBe(false);
+  });
+
   it("every handler is a function", () => {
     for (const def of defs) {
       expect(typeof def.handler).toBe("function");

@@ -58,8 +58,8 @@ COMMENT ON COLUMN dim_tag.parent_key IS 'Self-referencing for tag trees; NULL = 
 -- Words that should recall each other. Hand-kept and deliberately small: a row earns its place only
 -- when two words mean the same thing here but don't stem to the same lexeme.
 CREATE TABLE IF NOT EXISTS tag_synonyms (
-    term    VARCHAR(80) NOT NULL,
-    synonym VARCHAR(80) NOT NULL,
+    term    VARCHAR(80) NOT NULL CHECK (term ~ '^[a-z][a-z0-9-]*$'),
+    synonym VARCHAR(80) NOT NULL CHECK (synonym ~ '^[a-z][a-z0-9-]*$'),
     PRIMARY KEY (term, synonym)
 );
 
@@ -204,9 +204,10 @@ CREATE TABLE IF NOT EXISTS verification_events (
     id          SERIAL PRIMARY KEY,
     memory_id   INTEGER REFERENCES fact_memories(id) ON DELETE CASCADE,
 
-    result      VARCHAR(20) NOT NULL CHECK (result IN ('confirmed', 'superseded')),
-       -- confirmed  = still valid; no action needed on the chain
-       -- superseded = triggers a new fact + succession entry
+    result      VARCHAR(20) NOT NULL CHECK (result IN ('confirmed', 'superseded', 'surfaced')),
+       -- confirmed  = someone stood behind this fact; earns the recency bonus
+       -- superseded = it was contradicted
+       -- surfaced   = the hook injected it; earns nothing
 
     source      VARCHAR(100),          -- "user said so" | "found in code" | "inferred from conversation pattern"
     recorded_at TIMESTAMPTZ DEFAULT NOW()
@@ -280,9 +281,11 @@ JOIN fact_memories new_mem ON fs.new_fact      = new_mem.id;
 -- "prefer" matches the tag "preferences". The longer form does not, which is what keeps "preference"
 -- from matching "reference": the extra letters would have to be a suffix of the tag, and here they
 -- precede it.
+-- Escape the word before it becomes part of a regex, so a value that bypasses the check on tag_synonyms
+-- matches literally instead of matching the wrong tags.
 CREATE OR REPLACE FUNCTION fn_tag_matches_word(p_tag TEXT, p_word TEXT) RETURNS BOOLEAN AS $$
-    SELECT (p_tag ~ ('(^|-)' || p_word || '(s|-|$)')
-            OR (p_tag ~ ('(^|-)' || p_word || '[a-z]*(-|$)') AND length(p_word) + 6 >= length(p_tag)));
+    SELECT (p_tag ~ ('(^|-)' || regexp_replace(p_word, '([\.\^\$\|\(\)\*\+\?\[\]\{\}\\])', '\\\1', 'g') || '(s|-|$)')
+            OR (p_tag ~ ('(^|-)' || regexp_replace(p_word, '([\.\^\$\|\(\)\*\+\?\[\]\{\}\\])', '\\\1', 'g') || '[a-z]*(-|$)') AND length(p_word) + 6 >= length(p_tag)));
 $$ LANGUAGE sql IMMUTABLE;
 
 -- Link tags that belong to the same synonym group. Both sides of a tag_synonyms row count as one group.
@@ -293,6 +296,9 @@ CREATE OR REPLACE FUNCTION fn_link_synonym_tags() RETURNS INTEGER AS $$
 DECLARE
     v_linked INTEGER;
 BEGIN
+    -- ON COMMIT DROP only removes the table when the surrounding transaction commits, so a second
+    -- call inside one transaction would otherwise fail on the create.
+    DROP TABLE IF EXISTS _synonym_pairs;
     CREATE TEMP TABLE _synonym_pairs (parent_key SMALLINT, child_key SMALLINT) ON COMMIT DROP;
     INSERT INTO _synonym_pairs
     WITH group_members AS (
@@ -915,4 +921,4 @@ $$ LANGUAGE plpgsql;
 COMMIT;
 
 -- Record this version as applied (outside transaction for safety)
-INSERT INTO ltm_initialized (schema_version) VALUES (8) ON CONFLICT DO NOTHING;
+INSERT INTO ltm_initialized (schema_version) VALUES (9) ON CONFLICT DO NOTHING;

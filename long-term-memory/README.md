@@ -304,7 +304,7 @@ Fires after each assistant response completes. It stores nothing itself — it i
 
 1. **Skip trivial turns**: Turns under 100 characters, and turns the hook already handled, produce nothing.
 2. **Two prompts**: One asks for cross-session facts (decisions, tooling gotchas, how we work). The other asks specifically for what the turn revealed about the user, and names the categories session preload ranks first — `user-understanding`, `workflow-preferences`, `coding-style`, `user-preferences` — because a personal fact filed under a generic category never reaches the next session.
-3. **Daily Limit**: After 2000 facts stored in a day the hook surfaces a notice instead of prompting. The counter is incremented by the MCP server when a fact is actually stored, not when the hook fires, and it resets at midnight UTC via date-rollover in `bootstrap.sh`.
+3. **Daily Limit**: After 2000 facts stored in a day the hook still prompts, and adds a notice that the cap was reached. Nothing is refused: the MCP server stores past the cap and only logs. The counter is incremented by the MCP server when a fact is actually stored, not when the hook fires, and it resets at midnight UTC via date-rollover in `bootstrap.sh`.
 
 #### Debug Logging
 
@@ -334,7 +334,7 @@ tail -f "${CLAUDE_PLUGIN_DATA:-~/.claude/plugins/data/long-term-memory}"/ltm_sto
 | Entry | Meaning |
 |-------|---------|
 | `Daily store count: N/2000` | How many facts have been stored today |
-| `Daily limit reached — surfacing cap notice` | Hit the 2000-per-day cap; the hook asked instead of prompting |
+| `Daily limit reached — surfacing cap notice` | Hit the 2000-per-day cap; the hook still prompted and added a notice |
 
 The daily counter is stored in `${CLAUDE_PLUGIN_DATA}/ltm_session_store_count` as `count|YYYY-MM-DD`. It resets itself at midnight UTC — no manual reset needed. If you ever need to raise the cap, bump `2000` in [scripts/stop-eval.sh](./scripts/stop-eval.sh) and `DAILY_STORE_LIMIT` in [mcp-server/src/store-counter.ts](./mcp-server/src/store-counter.ts).
 

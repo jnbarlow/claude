@@ -119,7 +119,7 @@ export function buildToolDefinitions() {
   // ─── ltm_recall_by_text ────────────────────────────────────────────
   defs.push({
     name: "ltm_recall_by_text",
-    schema: { query: z.string(), current_context: z.string().optional(), min_score: z.number().optional() },
+    schema: { query: z.string(), current_context: z.string().optional(), min_score: z.number().optional(), deduplicate: z.boolean().optional() },
     handler: async ({ query, deduplicate, current_context, min_score }: any): Promise<McpResult> => {
       if (!getConnectionString()) return notConfigured();
       let result;
