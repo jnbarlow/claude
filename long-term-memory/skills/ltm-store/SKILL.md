@@ -119,22 +119,29 @@ The underlying database has these limits on string fields. Keep your values with
 
 Use when a stored memory becomes outdated or incomplete due to new information, user correction, or discovered contradiction. Marks old fact as superseded and creates versioned copy (`_v1`, `_v2`...). Returns `-1` gracefully if slug not found — never crashes mid-conversation.
 
-**Tool:** `ltm_supersede_fact(slug: string, new_title: string)`
+**Tool:** `ltm_supersede_fact(slug: string, new_title: string, new_body?: string, evidence?: string, succession_type?: string)`
+
+`succession_type` is one of `supersedes`, `refines`, or `contextualizes` and defaults to `supersedes`, so a title-only call behaves exactly as before. `new_body` defaults to the previous body when you leave it out, so you never blank out a memory by forgetting it. `evidence` is the one sentence saying why this changed — it shows up when someone asks how a belief evolved.
 
 ```
 Example call:
   ltm_supersede_fact(
-    slug = "css-framework-tailwind",     // old slug being replaced
-    new_title = "CSS Framework switched to vanilla + utility classes"
+    slug = "css-framework-tailwind",
+    new_title = "CSS kept to vanilla plus a handful of utility classes",
+    new_body = "Tailwind was dropped after two sessions. The utility classes stayed, but the framework's reset was fighting the host page's styles.",
+    evidence = "The reset clashed with the host page; only the utility classes were pulling their weight.",
+    succession_type = "refines"
   )
 
 Feedback: 🔄 Superseded: CSS framework changed from Tailwind to vanilla + utilities ✓
 ```
 
-**Succession types:**
-- `supersedes` — direct contradiction; the old fact is wrong.
-- `refines` — more precise version of the same idea (same direction, added detail).
-- `contextualizes` — was right but incomplete; here's additional context that changes interpretation.
+**Pick the succession type from what actually happened:**
+- `supersedes` — the old fact is wrong. Use this for a correction.
+- `refines` — the old fact was right but too coarse, and this is the more precise version.
+- `contextualizes` — the old fact stays true, and this adds context that changes how to read it.
+
+Defaulting everything to `supersedes` throws away exactly the distinction the chain exists to keep. A refinement recorded as a contradiction reads later as "we reversed ourselves" when we only got more specific.
 
 ### Verify a Fact (Silent Confirmation)
 

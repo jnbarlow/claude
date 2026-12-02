@@ -447,6 +447,12 @@ BEGIN
         RETURN -1;  -- truly gone or wrong prefix passed in
     END IF;
 
+    -- Reject an unknown succession type rather than storing a value the chain can't interpret.
+    IF p_succ_type NOT IN ('supersedes', 'refines', 'contextualizes') THEN
+        RAISE NOTICE 'fn_supersede_fact: unknown succession type "%"; expected supersedes, refines, or contextualizes.', p_succ_type;
+        RETURN -1;
+    END IF;
+
     -- Mark old as superseded
     UPDATE fact_memories SET is_current = false, updated_at = NOW() WHERE id = v_old_id;
 

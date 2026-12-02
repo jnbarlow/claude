@@ -1,17 +1,25 @@
--- Schema migration v7 -> v8: score recall by how many query terms a fact contains.
+-- Schema migration v7 -> v8.
 --
--- Root cause: fn_recall_by_text ranked solely by ts_rank, which is a density measure.
--- A long memory that genuinely covers four of a prompt's terms scores LOWER than a short
--- memory that mentions one of them in its title, so real matches clustered at scores 1-3.
--- The UserPromptSubmit hook then discarded anything below min_score 4, and it issued one
--- single-word query per keyword — a common word can never clear a floor calibrated so that
--- junk maxes out at 3. Measured 2026-12-02: the hook injected a memory on 3 of 54 prompts.
+-- 1. Score recall by how many query terms a fact contains.
 --
--- Fix: add a term-coverage component. Each distinct query lexeme present in the fact adds a
--- fixed weight, so a fact that shares several terms with the prompt outranks one that shares
--- one. ts_rank stays as a tiebreak. The hook sends all of a prompt's terms in ONE call so the
--- coverage accumulates. No pg_trgm: fact-level trigram similarity scores 1.0 for any fact that
--- merely contains the query word, which ranks noise above the real match (measured same day).
+--    fn_recall_by_text ranked solely by ts_rank, a density measure. A long memory that genuinely
+--    covers four of a prompt's terms scored LOWER than a short memory mentioning one of them in its
+--    title, so real matches clustered at scores 1-3. The UserPromptSubmit hook then discarded
+--    anything below min_score 4, and it issued one single-word query per keyword — a common word can
+--    never clear a floor calibrated so that junk maxes out at 3. Measured 2026-12-02: the hook
+--    injected a memory on 3 of 54 prompts.
+--
+--    Recall now adds a fixed weight per distinct query lexeme present in the fact, and the hook sends
+--    every term in one call so the coverage accumulates. ts_rank stays as a capped tiebreak. No
+--    pg_trgm: fact-level trigram similarity scores 1.0 for any fact that merely contains the query
+--    word, which ranks noise above the real match (measured the same day).
+--
+-- 2. Let a supersession record how understanding changed, not just that it changed.
+--
+--    fn_supersede_fact took only a new title, stored no evidence, and copied the old body forward,
+--    and every one of the 32 succession rows was type 'supersedes'. A refinement could not be told
+--    apart from a contradiction. It now takes the succession type, the evidence, and a new body, all
+--    optional so existing callers behave exactly as before.
 
 BEGIN;
 
@@ -132,6 +140,64 @@ $$ LANGUAGE plpgsql;
 -- above the hook's single-word noise floor and a four-term match well clear of it.
 INSERT INTO recall_weights (signal_name, weight_value) VALUES ('term_coverage', 12)
 ON CONFLICT (signal_name) DO UPDATE SET weight_value = EXCLUDED.weight_value;
+
+-- Function: supersede an existing fact and record why.
+-- p_succ_type, p_evidence, and p_new_body are all optional. Called with just a slug and a title,
+-- this behaves exactly as the v7 function did: type 'supersedes', no evidence, old body copied
+-- forward. A blank new body also falls back to the old one, so a title-only correction never
+-- stores an empty memory.
+CREATE OR REPLACE FUNCTION fn_supersede_fact(
+    p_old_slug     TEXT,
+    p_new_title    TEXT,
+    p_new_body     TEXT DEFAULT NULL,
+    p_evidence     TEXT DEFAULT NULL,
+    p_succ_type    VARCHAR(30) DEFAULT 'supersedes'
+) RETURNS INTEGER AS $$
+DECLARE
+    v_old_id      INTEGER;
+    v_new_id      INTEGER;
+BEGIN
+    -- Find current fact by slug. If not found, search for an already-versioned successor (_v1 _v2...) that IS current.
+    SELECT id INTO v_old_id FROM fact_memories WHERE slug = p_old_slug AND is_current = true;
+    IF NOT FOUND THEN
+        SELECT id INTO v_old_id FROM fact_memories WHERE slug LIKE p_old_slug || '_v%' AND is_current = true LIMIT 1;
+    END IF;
+
+    -- Still not found? Graceful fail — caller can handle without crashing mid-conversation.
+    IF NOT FOUND THEN
+        RAISE NOTICE 'fn_supersede_fact: no current memory found with slug "%" (it may have been superseded already)', p_old_slug;
+        RETURN -1;  -- truly gone or wrong prefix passed in
+    END IF;
+
+    -- Reject an unknown succession type rather than storing a value the chain can't interpret.
+    IF p_succ_type NOT IN ('supersedes', 'refines', 'contextualizes') THEN
+        RAISE NOTICE 'fn_supersede_fact: unknown succession type "%"; expected supersedes, refines, or contextualizes.', p_succ_type;
+        RETURN -1;
+    END IF;
+
+    -- Mark old as superseded
+    UPDATE fact_memories SET is_current = false, updated_at = NOW() WHERE id = v_old_id;
+
+    -- Create new fact with versioned slug to preserve history. Fall back to old body if nothing provided — don't store blank memories.
+    INSERT INTO fact_memories (category_key, context_key, slug, title, body, is_current)
+    SELECT category_key, context_key, slug || '_v' ||
+           (SELECT COUNT(*) FROM fact_memories WHERE slug LIKE p_old_slug || '%'),
+           p_new_title, COALESCE(NULLIF(p_new_body, ''), body), true
+    FROM fact_memories WHERE id = v_old_id
+    RETURNING id INTO v_new_id;
+
+    -- Insert succession chain entry
+    INSERT INTO fact_succession (original_fact, new_fact, succession_type, evidence)
+    VALUES (v_old_id, v_new_id, p_succ_type, p_evidence);
+
+    -- Copy tags from old to new
+    INSERT INTO fact_memory_tags (memory_id, tag_key)
+    SELECT v_new_id, tag_key FROM fact_memory_tags WHERE memory_id = v_old_id
+    ON CONFLICT DO NOTHING;
+
+    RETURN v_new_id;
+END;
+$$ LANGUAGE plpgsql;
 
 COMMIT;
 
