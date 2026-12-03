@@ -3,7 +3,7 @@ name: ltm-retrieve
 description: |
   Query long-term memory using the bundled MCP server. Recall facts, decisions, preferences relevant to the current task.
 allowed-tools: Read, Glob
-version: "1.2.1"
+version: "1.3.0"
 tags: [memory, postgresql, recall]
 ---
 
@@ -20,14 +20,16 @@ This is how setup guidance reaches users — without this relay they'd never kno
 
 ## 🔄 Session Preload (Automatic)
 
-At session start, bootstrap.sh calls `fn_session_preload(8)` and injects results into model context via stdout. This pre-loads up to 10 current memories weighted by category priority:
+At session start, bootstrap.sh calls `fn_session_preload(8)` and injects results into model context via stdout. This pre-loads up to 8 current memories weighted by category priority:
 
 | Category | Priority Weight | Loaded First? |
 |---|---|---|
 | `user-identity` | 100 | Yes — name, role, expertise |
+| `user-understanding` | 90 | Early — observations about the user |
 | `workflow-preferences` | 80 | Early — how user works |
 | `coding-style` | 75 | Early — conventions & taste |
 | `user-preferences` | 70 | Mid — general preferences |
+| `project-insights` | 60 | Mid — judgments about projects |
 | Any other category | 10 (default) | Only if < 10 higher-priority facts exist |
 
 A recency bonus (+20) is also applied to memories verified within the last 90 days. The preload output appears in hook context as `🧠 LTM: Session preload — ...`. Surface it on first turn per the rules above.
@@ -115,7 +117,7 @@ Uses dimension table lookups via tags. This is your first choice when you know r
 
 **Note:** Wildcard wrapping is automatic. Passing `"memory"` searches for tags containing "memory" (e.g., it will match the tag `memory-system`). You only need explicit `%` wildcards when you want precise control over the pattern.
 
-Tag hierarchy is supported: querying a parent tag recursively returns child-tagged facts too (e.g., searching `security` also finds things tagged `auth`, `jwt-patterns`).
+Tag hierarchy is supported: querying a parent tag recursively returns child-tagged facts too (e.g., searching `security` also finds things tagged `auth`, `jwt-patterns`). Synonym groups widen this further — tags that name the same idea (like `preferences` and `user-preference`) are linked, so a lookup on one also returns facts tagged with the others.
 
 ### Full-Text Deep Search (Broader Net)
 
@@ -123,7 +125,7 @@ Uses GIN index on title + body columns via PostgreSQL full-text search. Use this
 
 **Tool:** `ltm_recall_by_text(query: string)`
 
-⚠️ **KEEP FTS QUERIES SHORT (2–3 words max).** PostgreSQL's `plainto_tsquery` joins every word with AND — if no single row contains all your terms, you get zero results. A query like `"John Barlow user preferences personal information workflow"` will almost always return nothing because one memory doesn't contain every word.
+⚠️ **FTS defaults to OR mode with term-coverage scoring, so send the related terms in one call** — a fact is ranked by how many of them it contains, and splitting them into separate calls throws that signal away. AND mode still exists for strict matching. What still fails is a paragraph of unrelated words: coverage only helps when the terms belong together.
 
 **Do:** Split into multiple short queries rather than one long one.
 - ✅ `ltm_recall_by_text("user preference")` then `ltm_recall_by_text("workflow habit")` — two focused calls, both hit something.

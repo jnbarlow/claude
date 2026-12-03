@@ -3,7 +3,7 @@ name: ltm-store
 description: |
   Store facts, decisions, preferences, and context into PostgreSQL long-term memory using the bundled MCP server. Use this skill when important information should be remembered across sessions.
 allowed-tools: Read
-version: "1.2.1"
+version: "1.3.0"
 tags: [memory, postgresql, storage]
 ---
 
@@ -11,7 +11,7 @@ tags: [memory, postgresql, storage]
 
 ## ⚠️ DELETE is cleanup only — NEVER routine
 
-`ltm_delete_fact` **physically and irreversibly removes a memory** (and its tags, contexts, succession chain, and verification events). This is the data-layer equivalent of deleting a thought from your brain — there is no undo. Do NOT call it during normal conversation flow, never as part of supersession, and never to "clean up" memories that are merely outdated or incomplete (use `ltm_supersede_fact` for that instead — it's reversible).
+`ltm_delete_fact` **soft-deletes a memory** (`is_deleted` set, `deleted_at` stamped) so it drops out of recall, listing, and preload while the row stays recoverable until a future purge. Do NOT call it during normal conversation flow, never as part of supersession, and never to "clean up" memories that are merely outdated or incomplete (use `ltm_supersede_fact` for that instead — it keeps the history).
 
 Use delete ONLY when the user explicitly asks to remove/purge a memory, or when consolidating duplicates: after merging two duplicate memories into one current fact via supersession, you may delete the now-redundant old version(s) if the user confirms. See **Self-Heal** below for the full workflow.
 
@@ -29,7 +29,7 @@ When either trigger fires, run this pass:
 3. **Merge (reversible):** for duplicates, use `ltm_supersede_fact` to fold one into a `_v1` copy of the other — leaving exactly one current memory. This is safe and reversible.
 4. **Propose delete:** present the resulting list of superseded/redundant slugs as a *proposed* deletion for the user to approve in one tap. **Do not auto-delete.** Only call `ltm_delete_fact` after the user confirms.
 
-This keeps memory tidy without ever deleting silently — consistent with issue-7's "never automatically delete" rule.
+This keeps memory tidy without ever deleting silently — consistent with the "never automatically delete" rule.
 
 ## When to Store Information
 
@@ -37,9 +37,11 @@ Proactively persist the following throughout the session — including during fo
 
 ### Auto-Store Cap (How Hooks Work)
 
-Auto-stores are handled by the Stop hook (`scripts/stop-eval.sh`), which fires after each assistant response and stores high-value items automatically — you don't need to manually store them. There is a **daily cap of 100 auto-stores per calendar day** (reset at midnight UTC) so a single runaway loop can't spam the database. A long multi-hour session captures decisions from start to finish; only a multi-day runaway is bounded.
+Auto-stores are handled by the Stop hook (`scripts/stop-eval.sh`), which fires after each assistant response and injects two separate prompts — you don't need to manually store them. The first asks for anything worth remembering across sessions: decisions, debugging traps, tooling gotchas. The second asks only about the user: a preference, a habit, a correction, or a way of working, and it names the categories to use (`user-understanding`, `workflow-preferences`, `coding-style`, `user-preferences`). Those are the categories session preload ranks first, so a personal fact filed under a generic category never reaches the next session. Keep the two as separate facts.
 
-If you ever see a notice like *"⚠️ LTM daily store cap reached (100/day) with a NEW decision worth storing"*, it means we hit the cap and skipped a genuinely new item. It's safe to raise — just say so, and I'll bump the `100` limit in [scripts/stop-eval.sh](../../scripts/stop-eval.sh). Duplicates are always skipped silently regardless of the cap, so this only affects brand-new items.
+There is a **daily cap of 2000** (reset at midnight UTC), and it is advisory. Past 2000 the Stop hook still injects its prompt and adds a notice that the cap was reached; it never refuses. The MCP server stores past the cap as well and only logs, so a direct `ltm_store_memory` call is never blocked. The counter is incremented by the MCP server when a fact is actually stored, not by the hook, so it measures stores rather than prompts.
+
+If you ever see a notice like *"⚠️ LTM daily store cap reached (2000/day)"*, nothing was skipped — the prompt still fired and the store still goes through. The notice is informational. It's safe to raise the number — just say so, and I'll bump the `2000` limit in [scripts/stop-eval.sh](../../scripts/stop-eval.sh) and `DAILY_STORE_LIMIT` in [mcp-server/src/store-counter.ts](../../mcp-server/src/store-counter.ts).
 
 ### 0. Organic Observations (New — Proactive & Independent)
 **This is the default mode — and it fires even during focused work, not just conversation.** The whole session is a conversation with me; when you're deep in code edits, executing a task, or between tool calls, still notice opinions about you, patterns, and judgments worth recording. Don't wait for active back-and-forth to start observing. Think of this like getting to know someone over repeated conversations — observe and remember things without being explicitly told they matter:
@@ -117,22 +119,29 @@ The underlying database has these limits on string fields. Keep your values with
 
 Use when a stored memory becomes outdated or incomplete due to new information, user correction, or discovered contradiction. Marks old fact as superseded and creates versioned copy (`_v1`, `_v2`...). Returns `-1` gracefully if slug not found — never crashes mid-conversation.
 
-**Tool:** `ltm_supersede_fact(slug: string, new_title: string)`
+**Tool:** `ltm_supersede_fact(slug: string, new_title: string, new_body?: string, evidence?: string, succession_type?: string)`
+
+`succession_type` is one of `supersedes`, `refines`, or `contextualizes` and defaults to `supersedes`, so a title-only call behaves exactly as before. `new_body` defaults to the previous body when you leave it out, so you never blank out a memory by forgetting it. `evidence` is the one sentence saying why this changed — it shows up when someone asks how a belief evolved.
 
 ```
 Example call:
   ltm_supersede_fact(
-    slug = "css-framework-tailwind",     // old slug being replaced
-    new_title = "CSS Framework switched to vanilla + utility classes"
+    slug = "css-framework-tailwind",
+    new_title = "CSS kept to vanilla plus a handful of utility classes",
+    new_body = "Tailwind was dropped after two sessions. The utility classes stayed, but the framework's reset was fighting the host page's styles.",
+    evidence = "The reset clashed with the host page; only the utility classes were pulling their weight.",
+    succession_type = "refines"
   )
 
 Feedback: 🔄 Superseded: CSS framework changed from Tailwind to vanilla + utilities ✓
 ```
 
-**Succession types:**
-- `supersedes` — direct contradiction; the old fact is wrong.
-- `refines` — more precise version of the same idea (same direction, added detail).
-- `contextualizes` — was right but incomplete; here's additional context that changes interpretation.
+**Pick the succession type from what actually happened:**
+- `supersedes` — the old fact is wrong. Use this for a correction.
+- `refines` — the old fact was right but too coarse, and this is the more precise version.
+- `contextualizes` — the old fact stays true, and this adds context that changes how to read it.
+
+Defaulting everything to `supersedes` throws away exactly the distinction the chain exists to keep. A refinement recorded as a contradiction reads later as "we reversed ourselves" when we only got more specific.
 
 ### Verify a Fact (Silent Confirmation)
 
@@ -178,7 +187,7 @@ Example call:
 
 ### Delete a Memory (Cleanup Only — See Warning Above)
 
-**Physically and irreversibly removes a memory.** Use only for manual cleanup requests or after consolidating duplicates via supersession. Never call during normal flow; never auto-delete. Returns `-1` gracefully if slug not found — does not crash mid-conversation.
+**Marks a memory deleted** (`is_deleted`, with `deleted_at` stamped) so it drops out of recall, listing, and preload. The row stays in the table. Use only for manual cleanup requests or after consolidating duplicates via supersession. Never call during normal flow; never auto-delete. Returns `-1` gracefully if slug not found — does not crash mid-conversation.
 
 **Tool:** `ltm_delete_fact(slug: string)`
 

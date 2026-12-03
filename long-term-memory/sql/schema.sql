@@ -1,4 +1,4 @@
--- LTM Schema v6.0.0 -- Applied by bootstrap.sh on SessionStart
+-- LTM Schema v8.0.0 -- Applied by bootstrap.sh on SessionStart
 -- ============================================================
 -- PostgreSQL Long-Term Memory Schema (DDL)
 -- Generated from design discussion: 2026-06-21
@@ -53,7 +53,20 @@ CREATE TABLE IF NOT EXISTS dim_tag (
 );
 
 COMMENT ON TABLE dim_tag IS 'Axis: topic-based categorization with optional hierarchy';
-COMMENT ON COLUMN dim_tag.parent_key IS 'Self-referencing for tag trees; NULL = root tag';
+COMMENT ON COLUMN dim_tag.parent_key IS 'Self-referencing for tag trees; NULL = root tag. Set by fn_link_synonym_tags() from tag_synonyms, not by hand.';
+
+-- Words that should recall each other. Hand-kept and deliberately small: a row earns its place only
+-- when two words mean the same thing here but don't stem to the same lexeme.
+CREATE TABLE IF NOT EXISTS tag_synonyms (
+    term    VARCHAR(80) NOT NULL CHECK (term ~ '^[a-z][a-z0-9-]*$'),
+    synonym VARCHAR(80) NOT NULL CHECK (synonym ~ '^[a-z][a-z0-9-]*$'),
+    PRIMARY KEY (term, synonym)
+);
+
+INSERT INTO tag_synonyms (term, synonym) VALUES
+    ('preference', 'prefers'),
+    ('prefers',    'preference')
+ON CONFLICT DO NOTHING;
 
 
 -- -----------------------------------------------------------
@@ -174,7 +187,8 @@ INSERT INTO recall_weights (signal_name, weight_value) VALUES
     ('category_coding-style',             75),  -- coding conventions & taste
     ('category_user-understanding',       90),  -- organic observations about the user — opinions formed over time
     ('category_project-insights',         60),  -- judgments about projects, architecture, patterns noticed
-    ('category_user-preferences',         70)   -- general personal preferences
+    ('category_user-preferences',         70),  -- general personal preferences
+    ('term_coverage',                     12)   -- per distinct query lexeme present in a recalled fact
 ON CONFLICT (signal_name) DO UPDATE SET weight_value = EXCLUDED.weight_value;
 
 COMMENT ON TABLE recall_weights IS 'Configurable scoring signals for associative (non-compartmentalized) recall';
@@ -190,9 +204,10 @@ CREATE TABLE IF NOT EXISTS verification_events (
     id          SERIAL PRIMARY KEY,
     memory_id   INTEGER REFERENCES fact_memories(id) ON DELETE CASCADE,
 
-    result      VARCHAR(20) NOT NULL CHECK (result IN ('confirmed', 'superseded')),
-       -- confirmed  = still valid; no action needed on the chain
-       -- superseded = triggers a new fact + succession entry
+    result      VARCHAR(20) NOT NULL CHECK (result IN ('confirmed', 'superseded', 'surfaced')),
+       -- confirmed  = someone stood behind this fact; earns the recency bonus
+       -- superseded = it was contradicted
+       -- surfaced   = the hook injected it; earns nothing
 
     source      VARCHAR(100),          -- "user said so" | "found in code" | "inferred from conversation pattern"
     recorded_at TIMESTAMPTZ DEFAULT NOW()
@@ -262,6 +277,63 @@ JOIN fact_memories new_mem ON fs.new_fact      = new_mem.id;
 -- All operations are atomic within single transactions.
 -- -----------------------------------------------------------
 
+-- A group member matches a tag on word boundaries, and the shorter form tolerates a suffix so the stem
+-- "prefer" matches the tag "preferences". The longer form does not, which is what keeps "preference"
+-- from matching "reference": the extra letters would have to be a suffix of the tag, and here they
+-- precede it.
+-- Escape the word before it becomes part of a regex, so a value that bypasses the check on tag_synonyms
+-- matches literally instead of matching the wrong tags.
+CREATE OR REPLACE FUNCTION fn_tag_matches_word(p_tag TEXT, p_word TEXT) RETURNS BOOLEAN AS $$
+    SELECT (p_tag ~ ('(^|-)' || regexp_replace(p_word, '([\.\^\$\|\(\)\*\+\?\[\]\{\}\\])', '\\\1', 'g') || '(s|-|$)')
+            OR (p_tag ~ ('(^|-)' || regexp_replace(p_word, '([\.\^\$\|\(\)\*\+\?\[\]\{\}\\])', '\\\1', 'g') || '[a-z]*(-|$)') AND length(p_word) + 6 >= length(p_tag)));
+$$ LANGUAGE sql IMMUTABLE;
+
+-- Link tags that belong to the same synonym group. Both sides of a tag_synonyms row count as one group.
+-- Each group hangs off the tag whose name is the group's own word, so the root means something instead
+-- of being whichever tag happens to sort first. Tags in a group with no exact root stay unparented but
+-- remain reachable, because recall matches the group directly rather than relying on the parent walk.
+CREATE OR REPLACE FUNCTION fn_link_synonym_tags() RETURNS INTEGER AS $$
+DECLARE
+    v_linked INTEGER;
+BEGIN
+    -- ON COMMIT DROP only removes the table when the surrounding transaction commits, so a second
+    -- call inside one transaction would otherwise fail on the create.
+    DROP TABLE IF EXISTS _synonym_pairs;
+    CREATE TEMP TABLE _synonym_pairs (parent_key SMALLINT, child_key SMALLINT) ON COMMIT DROP;
+    INSERT INTO _synonym_pairs
+    WITH group_members AS (
+        SELECT term AS word, term AS group_name FROM tag_synonyms
+        UNION
+        SELECT synonym, term FROM tag_synonyms
+    )
+    SELECT root.tag_key, member.tag_key
+    FROM dim_tag member
+    JOIN group_members gm ON fn_tag_matches_word(member.tag_name, gm.word)
+    JOIN dim_tag root ON root.tag_name = gm.group_name
+    WHERE member.tag_key <> root.tag_key
+      AND member.tag_name <> gm.group_name;
+
+    UPDATE dim_tag child
+       SET parent_key = pairs.parent_key
+      FROM _synonym_pairs pairs
+     WHERE child.tag_key = pairs.child_key
+       AND child.parent_key IS DISTINCT FROM pairs.parent_key;
+    -- Only clear parent links this function previously created. Wiping every parent_key that isn't in
+    -- the current pair set would erase a group the moment a second synonym group existed, and it would
+    -- erase a parent someone set by hand. A link counts as owned when both tags are members of one group.
+    UPDATE dim_tag child
+       SET parent_key = NULL
+      FROM dim_tag parent, tag_synonyms s
+     WHERE child.parent_key = parent.tag_key
+       AND child.tag_key NOT IN (SELECT child_key FROM _synonym_pairs)
+       AND fn_tag_matches_word(child.tag_name, s.term)
+       AND fn_tag_matches_word(parent.tag_name, s.synonym);
+    GET DIAGNOSTICS v_linked = ROW_COUNT;
+    RETURN v_linked;
+END;
+$$ LANGUAGE plpgsql;
+
+
 -- Function 1: Store a new memory with auto-resolution of dimensions
 CREATE OR REPLACE FUNCTION fn_store_memory(
     p_slug        TEXT,
@@ -309,6 +381,9 @@ BEGIN
         ON CONFLICT DO NOTHING;
     END LOOP;
 
+    -- Connect any tag just touched to its synonyms, so a new tag is recallable by either word.
+    PERFORM fn_link_synonym_tags();
+
     RETURN v_fact_id;
 END;
 $$ LANGUAGE plpgsql;
@@ -351,15 +426,31 @@ BEGIN
 
     -- Resolve current context if provided.
     IF p_current_ctx IS NOT NULL THEN
-        SELECT context_key INTO v_ctx_key FROM dim_context WHERE context_name = p_current_ctx;
+        SELECT context_key INTO v_ctx_key FROM dim_context WHERE context_name = p_current_ctx AND is_active = true;
     END IF;
 
     RETURN QUERY
-    WITH RECURSIVE matched_tags AS (
-        -- Seed: tags whose names match the pattern directly.
+    WITH RECURSIVE group_members AS (
+        -- Both sides of a synonym row are one group, keyed by the row's term.
+        SELECT term AS word, term AS group_name FROM tag_synonyms
+        UNION
+        SELECT synonym, term FROM tag_synonyms
+    ),
+    matched_tags AS (
+        -- Seed: tags whose names match the pattern, plus tags in the same synonym group as a matched
+        -- tag. Both sides of a tag_synonyms row form one group, and the match is boundary-aware, so
+        -- "preference" catches "user-preference" and the plural but not "reference".
         SELECT tag_key, parent_key FROM dim_tag WHERE tag_name ILIKE v_pattern
+        UNION
+        SELECT other.tag_key, other.parent_key
+        FROM dim_tag matched
+        JOIN group_members gm ON fn_tag_matches_word(matched.tag_name, gm.word)
+        JOIN group_members go ON go.group_name = gm.group_name
+        JOIN dim_tag other ON fn_tag_matches_word(other.tag_name, go.word)
+        WHERE matched.tag_name ILIKE v_pattern
+          AND other.tag_key <> matched.tag_key
 
-        UNION ALL
+        UNION
 
         -- Recurse down: children of any matched tag also count.
         SELECT child.tag_key, child.parent_key
@@ -444,6 +535,12 @@ BEGIN
     IF NOT FOUND THEN
         RAISE NOTICE 'fn_supersede_fact: no current memory found with slug "%" (it may have been superseded already)', p_old_slug;
         RETURN -1;  -- truly gone or wrong prefix passed in
+    END IF;
+
+    -- Reject an unknown succession type rather than storing a value the chain can't interpret.
+    IF p_succ_type NOT IN ('supersedes', 'refines', 'contextualizes') THEN
+        RAISE NOTICE 'fn_supersede_fact: unknown succession type "%"; expected supersedes, refines, or contextualizes.', p_succ_type;
+        RETURN -1;
     END IF;
 
     -- Mark old as superseded
@@ -536,7 +633,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE FUNCTION fn_recall_by_text(
     p_query       TEXT,
     p_current_ctx TEXT DEFAULT NULL,
-    p_mode        TEXT DEFAULT 'OR'  -- NEW: 'AND' or 'OR', defaults to 'OR' for broader recall
+    p_mode        TEXT DEFAULT 'OR'  -- 'AND' or 'OR', defaults to 'OR' for broader recall
 ) RETURNS TABLE (
     fact_id         INTEGER,
     slug            TEXT,
@@ -554,17 +651,19 @@ DECLARE
     w_ctx_match     SMALLINT := 50;
     w_recency       SMALLINT := 20;
     w_succ_penalty  SMALLINT := -10;
+    w_term_coverage SMALLINT := 12;   -- per distinct query lexeme present in the fact
     v_tsquery       tsquery;
 BEGIN
     -- Load weights from config table (defaults above used if row missing).
-    SELECT weight_value INTO w_tag_hit      FROM recall_weights WHERE signal_name = 'tag_hit';
-    SELECT weight_value INTO w_ctx_match    FROM recall_weights WHERE signal_name = 'context_match';
-    SELECT weight_value INTO w_recency      FROM recall_weights WHERE signal_name = 'recency_bonus';
-    SELECT weight_value INTO w_succ_penalty FROM recall_weights WHERE signal_name = 'succession_penalty';
+    SELECT weight_value INTO w_tag_hit       FROM recall_weights WHERE signal_name = 'tag_hit';
+    SELECT weight_value INTO w_ctx_match     FROM recall_weights WHERE signal_name = 'context_match';
+    SELECT weight_value INTO w_recency       FROM recall_weights WHERE signal_name = 'recency_bonus';
+    SELECT weight_value INTO w_succ_penalty  FROM recall_weights WHERE signal_name = 'succession_penalty';
+    SELECT weight_value INTO w_term_coverage FROM recall_weights WHERE signal_name = 'term_coverage';
 
     -- Resolve current context if provided.
     IF p_current_ctx IS NOT NULL THEN
-        SELECT context_key INTO v_ctx_key FROM dim_context WHERE context_name = p_current_ctx;
+        SELECT context_key INTO v_ctx_key FROM dim_context WHERE context_name = p_current_ctx AND is_active = true;
     END IF;
 
     -- Build tsquery based on mode: OR (default, broader) or AND (strict).
@@ -601,8 +700,17 @@ BEGIN
                dc.category_name::VARCHAR(50)    AS category,
                dctx.context_name::TEXT          AS primary_context,
 
-               -- Base score: FTS rank (normalized 0-1 scaled to ~40 points max), plus configurable signals.
-               (ts_rank(to_tsvector('english', fm.title || ' ' || fm.body), v_tsquery) * 40)::INTEGER
+               -- Term coverage: how many of the query's distinct lexemes actually occur in this
+               -- fact. This is the signal ts_rank throws away — a fact sharing four terms with the
+               -- prompt beats one sharing a single term, regardless of how long either fact is.
+               (SELECT count(DISTINCT q)::INTEGER
+                  FROM regexp_split_to_table(v_tsquery::text, ' & | \| ') AS raw
+                       , LATERAL (SELECT btrim(raw, '''') AS q) s
+                 WHERE q <> '' AND to_tsvector('english', fm.title || ' ' || fm.body) @@ quote_literal(q)::tsquery)
+                 * w_term_coverage
+
+                 -- ts_rank kept as a small tiebreak only (capped), so density never overrides coverage.
+             + LEAST((ts_rank(to_tsvector('english', fm.title || ' ' || fm.body), v_tsquery) * 40)::INTEGER, 6)
              + CASE WHEN NOT fm.is_current THEN w_succ_penalty ELSE 0 END
              + CASE WHEN v_ctx_key IS NOT NULL
                         AND (fm.context_key = v_ctx_key OR EXISTS (
@@ -813,4 +921,4 @@ $$ LANGUAGE plpgsql;
 COMMIT;
 
 -- Record this version as applied (outside transaction for safety)
-INSERT INTO ltm_initialized (schema_version) VALUES (7) ON CONFLICT DO NOTHING;
+INSERT INTO ltm_initialized (schema_version) VALUES (9) ON CONFLICT DO NOTHING;

@@ -12,22 +12,19 @@ This implementation adds two new hooks to the Long-Term Memory (LTM) plugin that
 - **Hook Type**: UserPromptSubmit
 - **Purpose**: Evaluate if a user prompt warrants LTM lookup and inject relevant context
 - **Behavior**:
-  - Extracts keywords from user prompts using PostgreSQL's FTS capabilities
-  - Queries LTM via MCP server with OR mode (default) for broader recall
-  - Injects full memory content into Claude's context when relevant memories are found
+  - Pulls the prompt's keywords (lowercase, 4+ letters, stop words removed, capped at 12) into ONE query
+  - Queries LTM once and ranks by how many of those terms each fact contains, injecting only facts scoring 20 or above
+  - Reads the structured results rather than parsing the text, and records a verification for each fact it injects
   - Skips short prompts (< 5 characters) and empty inputs
 
 #### `scripts/stop-eval.sh`
 - **Hook Type**: Stop
-- **Purpose**: Evaluate if conversation information is worth storing in LTM
+- **Purpose**: Nudge Claude to store anything the turn produced that's worth remembering
 - **Behavior**:
-  - Detects decision patterns ("we should", "let's use", etc.)
-  - Queries LTM for existing memories on that topic (duplicate check)
-  - Auto-stores memories with guards:
-    - Decision pattern required
-    - Session limit (max 5 auto-stores per session)
-    - Minimum content length checks (20-500 chars)
-  - Outputs confirmation to stderr
+  - Skips trivial turns (under 100 characters) and turns the hook already handled
+  - Injects two prompts: one for cross-session facts, and one specifically for what the turn revealed about the user, naming the categories session preload ranks first
+  - Guards a daily cap of 2000 stored facts, counted by the MCP server when a fact is actually stored
+  - Does not store anything itself — the model decides and writes through the MCP tool
 
 #### `scripts/mcp-invoke.js`
 - **Purpose**: Node.js wrapper for invoking MCP tools from bash scripts
@@ -65,26 +62,26 @@ This implementation adds two new hooks to the Long-Term Memory (LTM) plugin that
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
 | Hook type | Command-type (bash scripts) | Avoid token overhead, deterministic execution |
-| MCP invocation | Node.js wrapper script | Reuse existing infrastructure, clean API |
-| Search approach | Pure FTS with OR/AND modes | Leverage PostgreSQL's built-in capabilities |
+| MCP invocation | Loopback HTTP daemon | Hooks POST to the daemon's `/api/tool` with the shared token |
+| Search approach | One combined full-text query, ranked by term coverage | A fact must share several of the prompt's terms to surface |
 | UserPromptSubmit | Inject context via `additionalContext` | Only reliable way on this event type |
-| Stop hook | Auto-store memories with guards | Proactive without being intrusive |
+| Stop hook | Inject a prompt; the model stores | The hook stores nothing itself, so a bad guess never writes |
 
 ## Key Features
 
 ### UserPromptSubmit Hook
-- **Intelligent keyword extraction**: Uses PostgreSQL's FTS for stop word removal and stemming
-- **OR mode by default**: Broader recall to catch more relevant memories (fixed in v4 — multi-word queries now work correctly)
-- **Context-aware scoring**: Passes project path as `current_context` parameter; matches get +50 score boost
-- **Minimum score filtering**: Drops results below score threshold (default: no filter, but hooks can set min_score=40)
-- **No truncation**: Include full memory content when recalled — partial memories could be misleading
-- **Graceful degradation**: Exits silently if MCP server unavailable
+- **Keyword extraction**: Lowercase words of 4+ letters, stop words removed, capped at 12 terms
+- **One query**: All terms go in a single call, scored by how many of them each fact contains
+- **Context-aware scoring**: Passes the project path as `current_context`; a match adds +50
+- **Score floor**: Injects only facts scoring 20 or above, which takes at least two shared terms
+- **Structured results**: Reads slug and score from the tool's structured output, never from the prose
+- **Graceful degradation**: Exits silently if the MCP server is unavailable
 
 ### Stop Hook
-- **Decision pattern detection**: Only triggers on clear decision signals
-- **Duplicate prevention**: Queries LTM before storing to avoid redundant memories
-- **Session limits**: Max 5 auto-stores per session prevents over-storing
-- **Content validation**: Skips very short or very long summaries
+- **Two prompts**: One for cross-session facts, one for what the turn revealed about the user
+- **Stores nothing itself**: The model decides what is worth keeping and writes it through the MCP tool
+- **Daily cap**: Stops prompting after 2000 facts stored in a day
+- **Skips trivial turns**: Turns under 100 characters, and turns the hook already handled, are ignored
 
 ## Testing
 
@@ -105,6 +102,8 @@ Migrations are applied automatically by the MCP server at bootstrap based on `sc
 | v3 → v4 | `sql/schema_v4.sql` | Fix broken OR mode tsquery construction (multi-word queries now work) |
 | v4 → v5 | `sql/schema_v5.sql` | Add `fn_list_memories` inventory + soft-delete route (`fn_delete_fact`) |
 | v5 → v6 | `sql/schema_v6.sql` | Fix OR-mode recall: single canonical `fn_recall_by_text`, operators as literal lexemes, case-insensitive multi-word matching |
+| v6 → v7 | `sql/schema_v7.sql` | Fix OR-mode recall stemming: query lexemes are stemmed the same way stored text is |
+| v7 → v8 | `sql/schema_v8.sql` | Term-coverage scoring, succession type/evidence/body, and tag synonym groups |
 
 All migrations are idempotent and safe to re-run. The server applies them in order and updates the version marker after each successful migration.
 

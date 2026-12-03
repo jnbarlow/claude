@@ -57,7 +57,7 @@ store_count() {
   if [[ "$raw" =~ ^[0-9]+$ ]]; then echo "$raw"; else echo "0"; fi
 }
 
-log_message "Daily store count: $(store_count)/500"
+log_message "Daily store count: $(store_count)/2000"
 
 # --- Step 3: Emit a prompt for Claude to decide storage --------------------------
 # Option A: judgment lives in the model, not bash regex. We inject an additionalContext
@@ -69,18 +69,22 @@ log_message "Daily store count: $(store_count)/500"
 
 # At the daily cap: only surface a notice for genuinely new items (nothing lost for
 # duplicates), so Claude can offer to reset/raise it.
-if [ "$(store_count)" -ge 500 ]; then
+if [ "$(store_count)" -ge 2000 ]; then
   log_message "Daily limit reached — surfacing cap notice"
   echo ""
-  echo "⚠️ LTM daily store cap reached (500/day). If you want more auto-stores today, say so and I'll raise the cap in scripts/stop-eval.sh."
+  echo "⚠️ LTM daily store cap reached (2000/day). If you want more auto-stores today, say so and I'll raise the cap in scripts/stop-eval.sh."
 fi
 
-# Build the injection prompt. Kept short (~80 tokens) so it's near-free per turn; Claude
-# acts on it only when a store is genuinely warranted. LTM-primary: route reusable facts to
-# Postgres, and reserve filesystem memory for things that are truly novel — this wording is
-# deliberately narrow (not "err toward storing") so it does not prime native auto-memory into
-# overdrive; see [[fs-memories-native-auto-memory-not-ltm-plugin]].
-INJECT_PROMPT="LTM auto-store check: If this turn produced something worth remembering across sessions — a decision we made, how we work together, a debugging trap or tooling gotcha that'd matter in other projects, or a stable preference — store it with the ltm_store_memory MCP tool via the ltm-store skill. Default to storing cross-session-worthy things; LTM is where durable facts live. Only write to filesystem memory for something genuinely novel with nowhere else to go."
+# Two asks, kept separate so neither crowds the other out. A smaller model follows one narrow
+# instruction where it ignores a broad one, and the personal-facts ask is the one that was being
+# dropped: project facts got stored while preferences never did.
+#
+# The second prompt names the priority categories because session preload ranks by category, and
+# those names are the ones it ranks highest. A personal fact filed under the generic "user"
+# category scores 10 and loses its slot to project notes, so it never reaches the next session.
+INJECT_PROMPT="LTM auto-store check: If this turn produced something worth remembering across sessions — a decision we made, how we work together, a debugging trap or tooling gotcha that'd matter in other projects, or a stable preference — store it with the ltm_store_memory MCP tool via the ltm-store skill. Default to storing cross-session-worthy things; LTM is where durable facts live. Only write to filesystem memory for something genuinely novel with nowhere else to go.
+
+Separately, if this turn revealed anything about the user — a preference, a habit, a correction to how you were working, or a way they like to work — store that as its own fact. Use one of these categories: user-understanding, workflow-preferences, coding-style, user-preferences. These are the categories session preload ranks first, so a fact filed anywhere else never reaches the next session."
 
 # Emit via hookSpecificOutput (Stop-hook contract requires hookEventName + optional additionalContext).
 jq -n \

@@ -32,18 +32,19 @@ Memories verified within the last 90 days get a +20 recency bonus. This preload 
 
 ### Relevance Scoring
 
-When recalling memories (via `fn_recall_by_text` or `fn_recall_by_topic`), each result gets a composite score from four signals in the `recall_weights` table:
+When recalling memories (via `fn_recall_by_text` or `fn_recall_by_topic`), each result gets a composite score from these signals in the `recall_weights` table:
 
 | Signal | Weight | When It Applies |
 |---|---|---|
+| `term_coverage` | +12 per term | Each distinct query term the fact actually contains. The dominant signal for text recall, so a fact sharing several terms with the prompt outranks one sharing a single word. |
 | `context_match` | +50 | Memory is from the same project as the current query (project path match) |
 | `tag_hit` | +30 per hit (capped at 3) | Memory tagged with a keyword from the query |
 | `recency_bonus` | +20 | Memory verified within last 90 days and still current |
 | `succession_penalty` | -10 | Memory is superseded by a newer fact (not excluded, just deprioritized) |
 
-Plus full-text search rank (normalized to ~40 points max). Scores are additive — a highly relevant memory from another project can still beat a mediocre match from the current one.
+Full-text rank is only a tiebreak, capped at 6 points, because as a density measure it ranked long, relevant memories below short ones. Scores are additive — a highly relevant memory from another project can still beat a mediocre match from the current one.
 
-**Minimum score filtering:** The MCP server accepts an optional `min_score` parameter (default: no filter). Set it to 40+ to drop low-relevance noise (single tag hit without context match).
+**Minimum score filtering:** The MCP server accepts an optional `min_score` parameter (default: no filter). The prompt hook sets it to 20, which a single common word cannot reach on its own — a fact has to share at least two of the prompt's terms to be injected.
 
 **OR vs AND mode:** Queries default to OR mode (broader recall) — each word in the query is matched independently. Use AND mode for strict matching across all terms.
 
@@ -264,11 +265,11 @@ The plugin exposes 11 tools via the bundled MCP server, each mapping to a Postgr
 | `ltm_get_succession_chain` | `fn_get_succession_chain()` | View history of a decision |
 | `ltm_session_preload` | `fn_session_preload()` | Load top identity/preference memories at session start |
 | `ltm_list_memories` | `fn_list_memories()` | Enumerate all memories (inventory / cleanup) |
-| `ltm_delete_fact` | `fn_delete_fact()` | **Delete a memory — irreversible, cleanup only** |
+| `ltm_delete_fact` | `fn_delete_fact()` | **Soft-delete a memory — cleanup only** |
 
 These tools are called automatically by the LTM skills — you don't need to invoke them directly. They use stdio transport (no network port), so there's no risk of port collisions with other applications.
 
-> ⚠️ `ltm_delete_fact` physically and irreversibly removes a memory row. It is cleanup-only — never called during normal conversation. See the [ltm-store skill](./long-term-memory/skills/ltm-store/SKILL.md) for its hardening rules.
+> ⚠️ `ltm_delete_fact` marks a memory deleted so it drops out of recall and listing; the row stays in the table. It is cleanup-only — never called during normal conversation. See the [ltm-store skill](./skills/ltm-store/SKILL.md) for its hardening rules.
 
 ## Hooks
 
@@ -291,27 +292,19 @@ Fires before each user prompt is submitted to Claude. Queries LTM for relevant m
 **Timeout:** 30 seconds (configurable)  
 **Output:** Injected into model context as `additionalContext`
 
-### Stop Hook (Auto-Store on Decision Detection)
+### Stop Hook (Prompt to Store)
 
-Fires after each assistant response completes. Evaluates whether the conversation contained a meaningful decision worth storing in LTM. If detected, automatically stores the memory without requiring explicit user action.
+Fires after each assistant response completes. It stores nothing itself — it injects a prompt asking the model to store whatever the turn produced that is worth remembering, and the model writes it through the MCP tool.
 
-**Configuration:** `hooks/hooks.json` → `Stop` event  
-**Script:** `scripts/stop-eval.sh`  
-**Daily Limit:** Max 100 auto-stores per calendar day (resets at midnight UTC — see "Auto-Store Cap" in the [ltm-store skill](./skills/ltm-store/SKILL.md))
+**Configuration:** `hooks/hooks.json` → `Stop` event
+**Script:** `scripts/stop-eval.sh`
+**Daily Limit:** Max 2000 stores per calendar day (resets at midnight UTC — see "Auto-Store Cap" in the [ltm-store skill](./skills/ltm-store/SKILL.md))
 
 #### How It Works
 
-1. **Pattern Detection**: Checks the last assistant message for decision signals across 4 categories:
-   - **Signal 1 — Explicit decision language**: "we should", "let's use", "I decided", "we'll go with", "we need to", "it makes sense to"
-   - **Signal 2 — Resolution/conclusion markers**: "the plan is", "i'm going to", "so the approach is", "in summary, we", "after thinking about it", "bottom line is"
-   - **Signal 3 — Contrast/choice language**: "instead of", "rather than using", "vs. I prefer", "compared to", "as opposed to", "better than"
-   - **Signal 4 — Insight/recognition markers**: "I realized", "turns out", "key insight is", "we should never", "always remember to", "the issue is"
-
-2. **Duplicate Check**: Queries LTM for existing memories on the extracted topic — skips if similar memory exists
-
-3. **Daily Limit**: Respects a cap of 100 auto-stores per calendar day (resets at midnight UTC via date-rollover in `bootstrap.sh`) so one runaway loop can't spam the database; a long multi-hour session captures decisions from start to finish. Duplicates are always skipped silently regardless of the cap.
-
-4. **Auto-Store**: Calls `ltm_store_memory` with category "decision" and auto-generated tags
+1. **Skip trivial turns**: Turns under 100 characters, and turns the hook already handled, produce nothing.
+2. **Two prompts**: One asks for cross-session facts (decisions, tooling gotchas, how we work). The other asks specifically for what the turn revealed about the user, and names the categories session preload ranks first — `user-understanding`, `workflow-preferences`, `coding-style`, `user-preferences` — because a personal fact filed under a generic category never reaches the next session.
+3. **Daily Limit**: After 2000 facts stored in a day the hook still prompts, and adds a notice that the cap was reached. Nothing is refused: the MCP server stores past the cap and only logs. The counter is incremented by the MCP server when a fact is actually stored, not when the hook fires, and it resets at midnight UTC via date-rollover in `bootstrap.sh`.
 
 #### Debug Logging
 
@@ -333,24 +326,17 @@ tail -f "${CLAUDE_PLUGIN_DATA:-~/.claude/plugins/data/long-term-memory}"/ltm_sto
 
 **Log format:**
 ```
-[2026-09-03 14:30:00] Signal 2 (resolution marker) detected
-[2026-09-03 14:30:00] Decision detected: The plan is to use Redis for caching...
-[2026-09-03 14:30:00] Daily store count: 1/100
-[2026-09-03 14:30:00] Extracted topic: The plan is to use Redis for caching
-[2026-09-03 14:30:00] No duplicate found — proceeding to store
-[2026-09-03 14:30:00] Storing memory: slug=decision-the-plan-is-to-use-redis-for-caching, topic=The plan is to use Redis for caching
-[2026-09-03 14:30:00] Successfully stored memory (slug=decision-the-plan-is-to-use-redis-for-caching)
+[2026-09-03 14:30:00] Daily store count: 1/2000
+[2026-09-03 14:30:00] Daily limit reached — surfacing cap notice
 ```
 
 **Common log entries:**
 | Entry | Meaning |
 |-------|---------|
-| `Signal N detected` | Which pattern matched (1-4) |
-| `Daily limit reached — skipping auto-store` | Hit the 100-per-day cap |
-| `Duplicate detected — skipping auto-store` | Similar memory already exists |
-| `Failed to store memory` | MCP server unavailable or LTM error |
+| `Daily store count: N/2000` | How many facts have been stored today |
+| `Daily limit reached — surfacing cap notice` | Hit the 2000-per-day cap; the hook still prompted and added a notice |
 
-The daily counter is stored in `${CLAUDE_PLUGIN_DATA}/ltm_session_store_count` as `count|YYYY-MM-DD`. It resets itself at midnight UTC — no manual reset needed. If you ever need to raise the cap, edit the `100` limit in [scripts/stop-eval.sh](./scripts/stop-eval.sh).
+The daily counter is stored in `${CLAUDE_PLUGIN_DATA}/ltm_session_store_count` as `count|YYYY-MM-DD`. It resets itself at midnight UTC — no manual reset needed. If you ever need to raise the cap, bump `2000` in [scripts/stop-eval.sh](./scripts/stop-eval.sh) and `DAILY_STORE_LIMIT` in [mcp-server/src/store-counter.ts](./mcp-server/src/store-counter.ts).
 
 **Daily log rotation:** Both LTM debug logs are rotated automatically at session start (via the SessionStart hook / `bootstrap.sh`). Each day's active log is archived to `<log>.<YYYY-MM-DD>` and reset fresh; only the 7 most recent archives are kept, so neither log nor its archives grows unbounded. The rotation runs once per calendar day — same-day re-runs of bootstrap are a no-op.
 
@@ -393,6 +379,7 @@ The plugin uses these core tables behind the scenes:
 | `dim_category`, `dim_context`, `dim_tag` | Dimension axes for fast integer-key joins (categories grow organically) |
 | `recall_weights` | Configurable scoring signals + category priority weights for session preload |
 | `fact_succession` | Directed graph of how knowledge evolved over time |
+| `tag_synonyms` | Groups of related tag words, so a topic lookup also finds facts tagged with a synonym |
 | `verification_events` | Timestamped confirmations tied to active use, not scheduled scans |
 
 **11 stored functions** provide the interface layer — callers never touch tables directly:
@@ -402,7 +389,7 @@ The plugin uses these core tables behind the scenes:
 - `fn_add_tags()` / `fn_add_context()` for post-storage mutations
 - `fn_session_preload()` for automatic identity/preference loading at session start
 - `fn_list_memories()` for inventory/cleanup enumeration (see ltm_list_memories)
-- `fn_delete_fact()` for irreversible hard-delete cleanup (see ltm_delete_fact)
+- `fn_delete_fact()` for soft-delete cleanup — the row is marked deleted, not removed (see ltm_delete_fact)
 
 **Category Priority System:** The `recall_weights` table stores configurable weights per category name (prefixed with `category_`). Categories like `user-identity`, `workflow-preferences`, and `coding-style` get higher scores so they load first during preload. Default weight is 10 for any unlisted category.
 

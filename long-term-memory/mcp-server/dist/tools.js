@@ -27,8 +27,8 @@ function filterInjectedResults(rows, slugField = "slug") {
     return { filteredRows: filtered, allFiltered };
 }
 const notConfigured = () => ({ content: [{ type: "text", text: "🧠 LTM not configured." }] });
-function fmt(text) {
-    return { content: [{ type: "text", text }] };
+function fmt(text, structuredContent) {
+    return structuredContent ? { content: [{ type: "text", text }], structuredContent } : { content: [{ type: "text", text }] };
 }
 // Build the tool-definition list. Each entry carries its Zod schema so both
 // transports expose identical input contracts.
@@ -46,6 +46,13 @@ export function buildToolDefinitions() {
             if (!result.ok)
                 return fmt("❌ Failed to store memory.");
             const fact_id = result.data?.rows[0]?.fn_store_memory;
+            // The context bonus matches the project path the recall hook sends. The model's own context
+            // string is a label ("hots", "the storefront project") and almost never equals that path, so
+            // attach the path as a second context when we know it. Failure here doesn't fail the store.
+            const projectDir = process.env.CLAUDE_PROJECT_DIR;
+            if (projectDir && projectDir !== context) {
+                await withClient(async (client) => client.query(`SELECT fn_add_context($1, $2)`, [slug, projectDir]));
+            }
             incrementDailyStoreCount();
             return fmt(`🧠 Stored (fact_id=${fact_id}) ✓`);
         },
@@ -84,13 +91,15 @@ export function buildToolDefinitions() {
                     output += `\n    Body: ${r.body || ""}`;
                 }
             }
-            return fmt(output);
+            return fmt(output, {
+                results: rows.map(r => ({ slug: r.slug, score: r.relevance_score, title: r.title, is_current: r.is_current })),
+            });
         },
     });
     // ─── ltm_recall_by_text ────────────────────────────────────────────
     defs.push({
         name: "ltm_recall_by_text",
-        schema: { query: z.string(), current_context: z.string().optional(), min_score: z.number().optional() },
+        schema: { query: z.string(), current_context: z.string().optional(), min_score: z.number().optional(), deduplicate: z.boolean().optional() },
         handler: async ({ query, deduplicate, current_context, min_score }) => {
             if (!getConnectionString())
                 return notConfigured();
@@ -127,22 +136,30 @@ export function buildToolDefinitions() {
                     output += `\n    Body: ${r.body || ""}`;
                 }
             }
-            return fmt(output);
+            return fmt(output, {
+                results: rows.map(r => ({ slug: r.slug, score: r.relevance_score, title: r.title, is_current: r.is_current })),
+            });
         },
     });
     // ─── ltm_supersede_fact ────────────────────────────────────────────
     defs.push({
         name: "ltm_supersede_fact",
-        schema: { slug: z.string(), new_title: z.string() },
-        handler: async ({ slug, new_title }) => {
+        schema: {
+            slug: z.string(),
+            new_title: z.string(),
+            new_body: z.string().optional(),
+            evidence: z.string().optional(),
+            succession_type: z.enum(["supersedes", "refines", "contextualizes"]).optional(),
+        },
+        handler: async ({ slug, new_title, new_body, evidence, succession_type }) => {
             if (!getConnectionString())
                 return notConfigured();
-            const result = await withClient(async (client) => client.query(`SELECT fn_supersede_fact($1, $2)`, [slug, new_title]));
+            const result = await withClient(async (client) => client.query(`SELECT fn_supersede_fact($1, $2, $3, $4, $5)`, [slug, new_title, new_body ?? null, evidence ?? null, succession_type ?? "supersedes"]));
             if (!result.ok || !result.data?.rows.length)
                 return fmt("❌ Failed to supersede.");
             const factVal = result.data.rows[0]?.fn_supersede_fact;
             if (factVal === -1)
-                return fmt(`⚠️ Slug "${slug}" not found — nothing to supersede.`);
+                return fmt(`⚠️ Slug "${slug}" not found or succession type not recognized — nothing changed.`);
             return fmt(`🔄 Superseded (new_id=${factVal}) ✓`);
         },
     });
@@ -196,7 +213,7 @@ export function buildToolDefinitions() {
         handler: async ({ slug_prefix }) => {
             if (!getConnectionString())
                 return notConfigured();
-            const result = await withClient(async (client) => client.query(`SELECT fact_id, slug, title, body, is_current FROM fn_get_succession_chain($1)`, [slug_prefix]));
+            const result = await withClient(async (client) => client.query(`SELECT fact_id, slug, title, body, is_current, succession_type, evidence FROM fn_get_succession_chain($1)`, [slug_prefix]));
             if (!result.ok || !result.data?.rows.length)
                 return fmt("🧠 No succession history.");
             const rows = result.data.rows;
@@ -204,6 +221,8 @@ export function buildToolDefinitions() {
             for (const r of rows) {
                 const status = r.is_current ? "(current)" : "[superseded]";
                 output += `\n  • [${status}] ${r.title}\n    Slug: ${r.slug}`;
+                if (r.succession_type)
+                    output += `\n    ${r.succession_type}${r.evidence ? `: ${r.evidence}` : ""}`;
                 if (typeof r.body === "string" && r.body.length > 120) {
                     output += `\n    Body: ${r.body.slice(0, 120)}…`;
                 }
